@@ -1,0 +1,736 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
+import { CheckCircle2, Heart, Info, Play, Upload, AlertCircle } from 'lucide-react';
+import { auth, authFetch, logOut } from './lib/firebase.ts';
+import type {
+  AppView,
+  CollectionDTO,
+  EpisodeDTO,
+  MediaItemDTO,
+  MediaServerDTO,
+  PlaybackMode,
+  UploadJobDTO,
+  UserPreferences,
+  UserProfile,
+} from './types/media.ts';
+import { SHOWCASE_COLLECTIONS, SHOWCASE_ITEMS, formatRuntime } from './data/showcaseCatalog.ts';
+import { Navbar } from './components/Navbar.tsx';
+import { MediaRow } from './components/MediaRow.tsx';
+import { DetailModal } from './components/DetailModal.tsx';
+import { VideoPlayer } from './components/VideoPlayer.tsx';
+import { UploadModal } from './components/UploadModal.tsx';
+import { AuthModal } from './components/AuthModal.tsx';
+import { ServerHubView } from './components/ServerHubView.tsx';
+import { LibraryView } from './components/LibraryView.tsx';
+import { ProfileView } from './components/ProfileView.tsx';
+import { AdminDashboardView } from './components/AdminDashboardView.tsx';
+
+interface ActivePlayback {
+  item: MediaItemDTO;
+  episode: EpisodeDTO | null;
+  streamUrl: string | null;
+  originalUrl?: string | null;
+  mode: PlaybackMode;
+  providerLabel?: string | null;
+  streamHint?: string | null;
+}
+
+interface ToastMessage {
+  id: number;
+  text: string;
+  tone: 'ok' | 'error';
+}
+
+export default function App() {
+  const [activeView, setActiveView] = useState<AppView>('home');
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+
+  const [items, setItems] = useState<MediaItemDTO[]>(SHOWCASE_ITEMS);
+  const [servers, setServers] = useState<MediaServerDTO[]>([]);
+  const [collections, setCollections] = useState<CollectionDTO[]>(SHOWCASE_COLLECTIONS);
+  const [uploads, setUploads] = useState<UploadJobDTO[]>([]);
+  const [loadingLibrary, setLoadingLibrary] = useState(false);
+
+  const [selectedItem, setSelectedItem] = useState<MediaItemDTO | null>(null);
+  const [playback, setPlayback] = useState<ActivePlayback | null>(null);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [uploadState, setUploadState] = useState<{
+    open: boolean;
+    attachItem: MediaItemDTO | null;
+    attachEpisode: EpisodeDTO | null;
+  }>({ open: false, attachItem: null, attachEpisode: null });
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const showToast = useCallback((text: string, tone: 'ok' | 'error' = 'ok') => {
+    const id = Date.now() + Math.random();
+    setToasts((prev) => [...prev.slice(-2), { id, text, tone }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3800);
+  }, []);
+
+  const loadAccountData = useCallback(async () => {
+    setLoadingLibrary(true);
+    try {
+      const [meRes, libRes] = await Promise.all([
+        authFetch('/api/me'),
+        authFetch('/api/library'),
+      ]);
+      if (!meRes.ok || !libRes.ok) {
+        throw new Error('Unable to sync your library from the server.');
+      }
+      const meData = (await meRes.json()) as { user: UserProfile };
+      const libData = (await libRes.json()) as {
+        items: MediaItemDTO[];
+        servers: MediaServerDTO[];
+        collections: CollectionDTO[];
+        uploads: UploadJobDTO[];
+      };
+      setUser(meData.user);
+      setItems(libData.items);
+      setServers(libData.servers);
+      setCollections(libData.collections);
+      setUploads(libData.uploads);
+      setSelectedItem((current) =>
+        current ? libData.items.find((i) => i.id === current.id) ?? null : null,
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Library sync failed.', 'error');
+    } finally {
+      setLoadingLibrary(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (fbUser) {
+        await loadAccountData();
+      } else {
+        setUser(null);
+        setItems(SHOWCASE_ITEMS);
+        setServers([]);
+        setCollections(SHOWCASE_COLLECTIONS);
+        setUploads([]);
+      }
+      setAuthReady(true);
+    });
+    return () => unsubscribe();
+  }, [loadAccountData]);
+
+  // Derived Home Rails
+  const featured = useMemo(
+    () => items.find((i) => i.isFeatured) ?? items[0] ?? null,
+    [items],
+  );
+  const continueWatching = useMemo(
+    () => items.filter((i) => i.progress && i.progress.percentComplete > 1 && !i.progress.completed),
+    [items],
+  );
+  const recentlyAdded = useMemo(() => [...items].slice(0, 12), [items]);
+  const movies = useMemo(() => items.filter((i) => i.mediaType === 'movie'), [items]);
+  const series = useMemo(() => items.filter((i) => i.mediaType === 'series'), [items]);
+  const myFavorites = useMemo(() => items.filter((i) => i.isFavorite), [items]);
+  const recentlyWatched = useMemo(
+    () =>
+      items
+        .filter((i) => i.progress)
+        .sort(
+          (a, b) =>
+            new Date(b.progress!.lastWatchedAt).getTime() -
+            new Date(a.progress!.lastWatchedAt).getTime(),
+        ),
+    [items],
+  );
+  const recommended = useMemo(
+    () => [...items].sort((a, b) => Number(b.rating ?? 0) - Number(a.rating ?? 0)),
+    [items],
+  );
+
+  const handlePlay = useCallback(
+    async (item: MediaItemDTO, episode?: EpisodeDTO | null) => {
+      if (!user || item.id.startsWith('showcase-')) {
+        setPlayback({
+          item,
+          episode: episode ?? null,
+          streamUrl: null,
+          mode: 'preview',
+        });
+        return;
+      }
+
+      try {
+        const res = await authFetch(`/api/media/${item.id}/stream-token`, {
+          method: 'POST',
+          body: JSON.stringify({ episodeId: episode?.id ?? null }),
+        });
+        const data = (await res.json()) as {
+          mode?: PlaybackMode;
+          streamUrl?: string | null;
+          originalUrl?: string | null;
+          providerLabel?: string | null;
+          hint?: string | null;
+          error?: string;
+        };
+        if (!res.ok) throw new Error(data.error || 'Could not start stream.');
+        setPlayback({
+          item,
+          episode: episode ?? null,
+          streamUrl: data.streamUrl ?? null,
+          originalUrl: data.originalUrl ?? null,
+          mode: data.mode ?? 'preview',
+          providerLabel: data.providerLabel ?? null,
+          streamHint: data.hint ?? null,
+        });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Playback authorization failed.', 'error');
+      }
+    },
+    [user, showToast],
+  );
+
+  const handleToggleFavorite = useCallback(
+    async (item: MediaItemDTO) => {
+      if (!user || item.id.startsWith('showcase-')) {
+        setItems((prev) =>
+          prev.map((i) => (i.id === item.id ? { ...i, isFavorite: !i.isFavorite } : i)),
+        );
+        setSelectedItem((cur) =>
+          cur && cur.id === item.id ? { ...cur, isFavorite: !cur.isFavorite } : cur,
+        );
+        return;
+      }
+      try {
+        const res = await authFetch(`/api/media/${item.id}/favorite`, { method: 'POST' });
+        const data = (await res.json()) as { isFavorite?: boolean };
+        if (res.ok && typeof data.isFavorite === 'boolean') {
+          setItems((prev) =>
+            prev.map((i) => (i.id === item.id ? { ...i, isFavorite: data.isFavorite } : i)),
+          );
+          setSelectedItem((cur) =>
+            cur && cur.id === item.id ? { ...cur, isFavorite: data.isFavorite } : cur,
+          );
+          showToast(data.isFavorite ? 'Added to favorites.' : 'Removed from favorites.');
+        }
+      } catch {
+        showToast('Could not update favorites.', 'error');
+      }
+    },
+    [user, showToast],
+  );
+
+  const handleSaveProgress = useCallback(
+    async (positionSeconds: number, durationSeconds: number) => {
+      if (!playback) return;
+      const pct = durationSeconds > 0 ? Math.min(100, (positionSeconds / durationSeconds) * 100) : 0;
+      const localProgress = {
+        mediaItemId: playback.item.id,
+        episodeId: playback.episode?.id ?? null,
+        positionSeconds: Math.round(positionSeconds),
+        durationSeconds: Math.round(durationSeconds),
+        percentComplete: Number(pct.toFixed(1)),
+        completed: pct >= 92,
+        lastWatchedAt: new Date().toISOString(),
+      };
+
+      setItems((prev) =>
+        prev.map((i) => (i.id === playback.item.id && !playback.episode ? { ...i, progress: localProgress } : i)),
+      );
+
+      if (!user || playback.item.id.startsWith('showcase-')) return;
+      try {
+        await authFetch('/api/progress', {
+          method: 'POST',
+          body: JSON.stringify({
+            mediaItemId: playback.item.id,
+            episodeId: playback.episode?.id ?? null,
+            positionSeconds,
+            durationSeconds,
+          }),
+        });
+      } catch {
+        // Silently ignore background progress sync glitches
+      }
+    },
+    [playback, user],
+  );
+
+  const handleEditMetadata = async (
+    itemId: string,
+    updates: {
+      title: string;
+      overview: string;
+      releaseYear: number | null;
+      runtimeMinutes: number | null;
+      genres: string[];
+      resolution: string | null;
+      streamUrl?: string | null;
+      mediaType: 'movie' | 'series' | 'personal';
+    },
+  ) => {
+    const res = await authFetch(`/api/media/${itemId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(updates),
+    });
+    if (!res.ok) {
+      const d = (await res.json()) as { error?: string };
+      showToast(d.error || 'Failed to save changes.', 'error');
+      return;
+    }
+    showToast('Metadata updated.');
+    await loadAccountData();
+  };
+
+  const handleDeleteItem = async (item: MediaItemDTO) => {
+    const res = await authFetch(`/api/media/${item.id}`, { method: 'DELETE' });
+    if (res.ok) {
+      showToast(`Removed "${item.title}".`);
+      setSelectedItem(null);
+      await loadAccountData();
+    } else {
+      showToast('Failed to delete title.', 'error');
+    }
+  };
+
+  const handleAddEpisode = async (
+    seriesId: string,
+    payload: {
+      seasonNumber: number;
+      episodeNumber: number;
+      episodeTitle: string;
+      overview: string;
+      runtimeMinutes: number | null;
+      streamUrl?: string | null;
+    },
+  ) => {
+    const res = await authFetch(`/api/media/${seriesId}/episodes`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const d = (await res.json()) as { error?: string };
+      showToast(d.error || 'Could not add episode.', 'error');
+      return;
+    }
+    showToast('Episode added.');
+    await loadAccountData();
+  };
+
+  const handleCreateCollection = async (name: string, description: string) => {
+    const res = await authFetch('/api/collections', {
+      method: 'POST',
+      body: JSON.stringify({ name, description }),
+    });
+    if (res.ok) {
+      showToast(`Collection "${name}" created.`);
+      await loadAccountData();
+    } else {
+      showToast('Failed to create collection.', 'error');
+    }
+  };
+
+  const handleDeleteCollection = async (id: string) => {
+    const res = await authFetch(`/api/collections/${id}`, { method: 'DELETE' });
+    if (res.ok) {
+      showToast('Collection removed.');
+      await loadAccountData();
+    }
+  };
+
+  const handleToggleCollectionItem = async (collectionId: string, mediaItemId: string) => {
+    const res = await authFetch(`/api/collections/${collectionId}/items`, {
+      method: 'POST',
+      body: JSON.stringify({ mediaItemId }),
+    });
+    if (res.ok) {
+      await loadAccountData();
+      showToast('Collection updated.');
+    }
+  };
+
+  const handleSaveProfile = async (displayName: string, preferences: UserPreferences) => {
+    const res = await authFetch('/api/me', {
+      method: 'PATCH',
+      body: JSON.stringify({ displayName, preferences }),
+    });
+    if (res.ok) {
+      const d = (await res.json()) as { user: UserProfile };
+      setUser(d.user);
+      showToast('Profile preferences saved.');
+    } else {
+      showToast('Could not save profile preferences.', 'error');
+    }
+  };
+
+  const handleSignOut = async () => {
+    await logOut();
+    setActiveView('home');
+    showToast('Signed out.');
+  };
+
+  const featuredMeta = featured
+    ? [
+        featured.releaseYear ? String(featured.releaseYear) : null,
+        featured.genres.join(', ') || null,
+        formatRuntime(featured.runtimeMinutes) || null,
+        featured.resolution ?? null,
+      ].filter(Boolean)
+    : [];
+
+  return (
+    <div className="min-h-screen bg-[#09090B] text-[#F4F4F5] flex flex-col">
+      <Navbar
+        activeView={activeView}
+        onNavigate={(view) => {
+          setActiveView(view);
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
+        user={user}
+        onOpenAuth={() => setAuthOpen(true)}
+      />
+
+      <main className="flex-1">
+        {activeView === 'home' && (
+          <div className="pb-28">
+            {/* Featured Cinematic Hero Banner */}
+            {featured && (
+              <section className="relative w-full min-h-[76vh] max-h-[820px] flex items-end overflow-hidden bg-[#09090B]">
+                {(featured.backdropUrl || featured.posterUrl) && (
+                  <img
+                    src={featured.backdropUrl || featured.posterUrl || ''}
+                    alt={featured.title}
+                    referrerPolicy="no-referrer"
+                    className="absolute inset-0 w-full h-full object-cover object-center"
+                  />
+                )}
+                <div className="absolute inset-0 bg-gradient-to-t from-[#09090B] via-[#09090B]/45 to-[#09090B]/20" />
+                <div className="absolute inset-0 bg-gradient-to-r from-[#09090B]/92 via-[#09090B]/40 to-transparent" />
+
+                <div className="relative z-10 max-w-[1440px] mx-auto w-full px-5 md:px-10 pt-28 pb-12 sm:pb-16">
+                  <div className="max-w-xl">
+                    <p className="text-xs font-medium tracking-[0.12em] text-[#E4E4E7]/80 uppercase mb-3">
+                      Featured in your vault
+                    </p>
+                    <h1 className="font-display text-4xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight text-white leading-[1.05] text-balance">
+                      {featured.title}
+                    </h1>
+
+                    {featuredMeta.length > 0 && (
+                      <div className="mt-3.5 flex flex-wrap items-center gap-2 text-xs sm:text-sm text-[#D4D4D8]">
+                        {featuredMeta.map((part, idx) => (
+                          <React.Fragment key={idx}>
+                            {idx > 0 && <span aria-hidden="true">·</span>}
+                            <span>{part}</span>
+                          </React.Fragment>
+                        ))}
+                      </div>
+                    )}
+
+                    <p className="mt-4 text-sm sm:text-[15px] leading-relaxed text-[#D4D4D8] line-clamp-3">
+                      {featured.overview}
+                    </p>
+
+                    <div className="mt-7 flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => handlePlay(featured)}
+                        className="flex items-center gap-2 px-6 py-3 rounded-lg bg-[#F4F4F5] hover:bg-white text-[#09090B] text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Play className="w-4 h-4 fill-current" />
+                        {featured.progress && featured.progress.percentComplete > 1 && !featured.progress.completed
+                          ? 'Resume'
+                          : 'Play'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setSelectedItem(featured)}
+                        className="flex items-center gap-2 px-5 py-3 rounded-lg bg-white/14 hover:bg-white/22 backdrop-blur-sm text-white text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Info className="w-4 h-4" />
+                        More Info
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleFavorite(featured)}
+                        aria-label={featured.isFavorite ? 'Remove from favorites' : 'Add to favorites'}
+                        className={`p-3 rounded-lg transition-colors cursor-pointer ${
+                          featured.isFavorite
+                            ? 'bg-[#E11D48] text-white'
+                            : 'bg-white/12 hover:bg-white/20 text-white'
+                        }`}
+                      >
+                        <Heart className={`w-4 h-4 ${featured.isFavorite ? 'fill-current' : ''}`} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* Horizontal Scrolling Rails */}
+            <div className="space-y-4 -mt-4 relative z-20">
+              {loadingLibrary && !authReady ? null : (
+                <>
+                  <MediaRow
+                    title="Continue Watching"
+                    subtitle="Pick up exactly where you left off across devices"
+                    items={continueWatching}
+                    wide
+                    onSelect={setSelectedItem}
+                    onPlay={(item) => handlePlay(item)}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                  <MediaRow
+                    title="Recently Added"
+                    items={recentlyAdded}
+                    onSelect={setSelectedItem}
+                    onPlay={(item) => handlePlay(item)}
+                    onToggleFavorite={handleToggleFavorite}
+                    action={
+                      <button
+                        type="button"
+                        onClick={() =>
+                          user
+                            ? setUploadState({ open: true, attachItem: null, attachEpisode: null })
+                            : setAuthOpen(true)
+                        }
+                        className="hidden sm:flex items-center gap-1.5 text-xs font-medium text-[#A1A1AA] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        Add Media
+                      </button>
+                    }
+                  />
+                  <MediaRow
+                    title="Popular Movies"
+                    items={movies}
+                    onSelect={setSelectedItem}
+                    onPlay={(item) => handlePlay(item)}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                  <MediaRow
+                    title="My Favorites"
+                    items={myFavorites}
+                    onSelect={setSelectedItem}
+                    onPlay={(item) => handlePlay(item)}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                  <MediaRow
+                    title="TV Shows"
+                    items={series}
+                    onSelect={setSelectedItem}
+                    onPlay={(item) => handlePlay(item)}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                  <MediaRow
+                    title="Recommended for You"
+                    items={recommended}
+                    onSelect={setSelectedItem}
+                    onPlay={(item) => handlePlay(item)}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                  <MediaRow
+                    title="Recently Watched"
+                    items={recentlyWatched}
+                    onSelect={setSelectedItem}
+                    onPlay={(item) => handlePlay(item)}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                  {collections.map((col) => {
+                    const colItems = items.filter((i) => col.itemIds.includes(i.id));
+                    return (
+                      <MediaRow
+                        key={col.id}
+                        title={col.name}
+                        subtitle={col.description || 'Personal collection'}
+                        items={colItems}
+                        onSelect={setSelectedItem}
+                        onPlay={(item) => handlePlay(item)}
+                        onToggleFavorite={handleToggleFavorite}
+                      />
+                    );
+                  })}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {activeView === 'movies' && (
+          <LibraryView
+            heading="Movies"
+            initialFilter="movie"
+            items={items}
+            collections={collections}
+            uploads={uploads}
+            isAuthenticated={Boolean(user)}
+            onSelect={setSelectedItem}
+            onPlay={(item) => handlePlay(item)}
+            onToggleFavorite={handleToggleFavorite}
+            onOpenUpload={() => setUploadState({ open: true, attachItem: null, attachEpisode: null })}
+            onCreateCollection={handleCreateCollection}
+            onDeleteCollection={handleDeleteCollection}
+            onOpenAuth={() => setAuthOpen(true)}
+          />
+        )}
+
+        {activeView === 'series' && (
+          <LibraryView
+            heading="TV Shows"
+            initialFilter="series"
+            items={items}
+            collections={collections}
+            uploads={uploads}
+            isAuthenticated={Boolean(user)}
+            onSelect={setSelectedItem}
+            onPlay={(item) => handlePlay(item)}
+            onToggleFavorite={handleToggleFavorite}
+            onOpenUpload={() => setUploadState({ open: true, attachItem: null, attachEpisode: null })}
+            onCreateCollection={handleCreateCollection}
+            onDeleteCollection={handleDeleteCollection}
+            onOpenAuth={() => setAuthOpen(true)}
+          />
+        )}
+
+        {activeView === 'library' && (
+          <LibraryView
+            heading="My Library"
+            initialFilter="all"
+            items={items}
+            collections={collections}
+            uploads={uploads}
+            isAuthenticated={Boolean(user)}
+            onSelect={setSelectedItem}
+            onPlay={(item) => handlePlay(item)}
+            onToggleFavorite={handleToggleFavorite}
+            onOpenUpload={() => setUploadState({ open: true, attachItem: null, attachEpisode: null })}
+            onCreateCollection={handleCreateCollection}
+            onDeleteCollection={handleDeleteCollection}
+            onOpenAuth={() => setAuthOpen(true)}
+          />
+        )}
+
+        {activeView === 'servers' && (
+          <ServerHubView
+            servers={servers}
+            isAuthenticated={Boolean(user)}
+            onOpenAuth={() => setAuthOpen(true)}
+            onRefresh={loadAccountData}
+            onToast={showToast}
+          />
+        )}
+
+        {activeView === 'profile' && (
+          <ProfileView
+            user={user}
+            onOpenAuth={() => setAuthOpen(true)}
+            onOpenAdmin={() => setActiveView('admin')}
+            onSignOut={handleSignOut}
+            onSaveProfile={handleSaveProfile}
+          />
+        )}
+
+        {activeView === 'admin' && user?.role === 'admin' && (
+          <AdminDashboardView onToast={showToast} />
+        )}
+      </main>
+
+      {/* Quiet Footer */}
+      <footer className="hidden md:block border-t border-white/6 py-8 px-10">
+        <div className="max-w-[1440px] mx-auto flex items-center justify-between text-xs text-[#71717A]">
+          <span className="font-display font-bold tracking-[0.14em] text-[#A1A1AA]">CINEVAULT</span>
+          <span>Self-owned media streaming · Metadata separated from video storage</span>
+        </div>
+      </footer>
+
+      {/* Modals & Immersive Player */}
+      <DetailModal
+        item={selectedItem}
+        collections={collections}
+        isAuthenticated={Boolean(user)}
+        onClose={() => setSelectedItem(null)}
+        onPlay={handlePlay}
+        onToggleFavorite={handleToggleFavorite}
+        onAttachMedia={(item, episode) =>
+          setUploadState({ open: true, attachItem: item, attachEpisode: episode ?? null })
+        }
+        onEditMetadata={handleEditMetadata}
+        onDelete={handleDeleteItem}
+        onToggleCollection={handleToggleCollectionItem}
+        onAddEpisode={handleAddEpisode}
+      />
+
+      {playback && (
+        <VideoPlayer
+          item={playback.item}
+          episode={playback.episode}
+          streamUrl={playback.streamUrl}
+          originalUrl={playback.originalUrl}
+          streamMode={playback.mode}
+          providerLabel={playback.providerLabel}
+          streamHint={playback.streamHint}
+          defaultSpeed={user?.preferences.defaultPlaybackSpeed ?? 1}
+          autoplayNext={user?.preferences.autoplayNextEpisode ?? true}
+          onClose={() => setPlayback(null)}
+          onSaveProgress={handleSaveProgress}
+          onNextEpisode={(ep) => handlePlay(playback.item, ep)}
+          onAttachVideo={
+            user && !playback.item.id.startsWith('showcase-')
+              ? () =>
+                  setUploadState({
+                    open: true,
+                    attachItem: playback.item,
+                    attachEpisode: playback.episode,
+                  })
+              : () => setAuthOpen(true)
+          }
+        />
+      )}
+
+      <UploadModal
+        open={uploadState.open}
+        attachItem={uploadState.attachItem}
+        attachEpisode={uploadState.attachEpisode}
+        onClose={() => setUploadState({ open: false, attachItem: null, attachEpisode: null })}
+        onUploaded={async () => {
+          showToast('Media saved to your library.');
+          await loadAccountData();
+        }}
+      />
+
+      <AuthModal
+        open={authOpen}
+        onClose={() => setAuthOpen(false)}
+        onSuccess={() => showToast('Signed in to CINEVAULT.')}
+      />
+
+      {/* Toast Stack */}
+      <div className="fixed bottom-20 md:bottom-6 right-5 z-[70] flex flex-col gap-2 pointer-events-none">
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            className={`pointer-events-auto flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-medium shadow-2xl border ${
+              t.tone === 'error'
+                ? 'bg-[#1C1216] border-[#E11D48]/40 text-[#FDA4AF]'
+                : 'bg-[#141418] border-white/12 text-white'
+            }`}
+          >
+            {t.tone === 'error' ? (
+              <AlertCircle className="w-4 h-4 shrink-0 text-[#E11D48]" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+            )}
+            <span>{t.text}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

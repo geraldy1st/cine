@@ -1,0 +1,6 @@
+{
+  "name": "CINEVAULT",
+  "description": "Personal cinematic streaming platform where you control your own media servers, storage, and video library.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

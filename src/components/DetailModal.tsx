@@ -1,0 +1,675 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Check,
+  Edit3,
+  FolderPlus,
+  Heart,
+  Play,
+  Plus,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type { CollectionDTO, EpisodeDTO, MediaItemDTO } from '../types/media.ts';
+import { formatBytes, formatRuntime } from '../data/showcaseCatalog.ts';
+import { parseCloudStreamLink } from '../lib/cloud-links.ts';
+
+interface DetailModalProps {
+  item: MediaItemDTO | null;
+  collections: CollectionDTO[];
+  isAuthenticated: boolean;
+  onClose: () => void;
+  onPlay: (item: MediaItemDTO, episode?: EpisodeDTO | null) => void;
+  onToggleFavorite: (item: MediaItemDTO) => void;
+  onAttachMedia: (item: MediaItemDTO, episode?: EpisodeDTO | null) => void;
+  onEditMetadata: (itemId: string, updates: {
+    title: string;
+    overview: string;
+    releaseYear: number | null;
+    runtimeMinutes: number | null;
+    genres: string[];
+    resolution: string | null;
+    streamUrl?: string | null;
+    mediaType: 'movie' | 'series' | 'personal';
+  }) => Promise<void>;
+  onDelete: (item: MediaItemDTO) => Promise<void>;
+  onToggleCollection: (collectionId: string, itemId: string) => Promise<void>;
+  onAddEpisode: (seriesId: string, payload: {
+    seasonNumber: number;
+    episodeNumber: number;
+    episodeTitle: string;
+    overview: string;
+    runtimeMinutes: number | null;
+    streamUrl?: string | null;
+  }) => Promise<void>;
+}
+
+export function DetailModal({
+  item,
+  collections,
+  isAuthenticated,
+  onClose,
+  onPlay,
+  onToggleFavorite,
+  onAttachMedia,
+  onEditMetadata,
+  onDelete,
+  onToggleCollection,
+  onAddEpisode,
+}: DetailModalProps) {
+  const [selectedSeasonNum, setSelectedSeasonNum] = useState(1);
+  const [editing, setEditing] = useState(false);
+  const [showCollections, setShowCollections] = useState(false);
+  const [showAddEpisode, setShowAddEpisode] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  // Edit form
+  const [editTitle, setEditTitle] = useState('');
+  const [editOverview, setEditOverview] = useState('');
+  const [editYear, setEditYear] = useState('');
+  const [editRuntime, setEditRuntime] = useState('');
+  const [editGenres, setEditGenres] = useState('');
+  const [editResolution, setEditResolution] = useState('');
+  const [editStreamUrl, setEditStreamUrl] = useState('');
+  const [editType, setEditType] = useState<'movie' | 'series' | 'personal'>('movie');
+
+  // Episode form
+  const [epSeason, setEpSeason] = useState('1');
+  const [epNumber, setEpNumber] = useState('1');
+  const [epTitle, setEpTitle] = useState('');
+  const [epOverview, setEpOverview] = useState('');
+  const [epRuntime, setEpRuntime] = useState('45');
+  const [epUrl, setEpUrl] = useState('');
+
+  useEffect(() => {
+    if (!item) return;
+    setEditing(false);
+    setConfirmDelete(false);
+    setShowCollections(false);
+    setShowAddEpisode(false);
+    setSelectedSeasonNum(item.seasons?.[0]?.seasonNumber ?? 1);
+    setEditTitle(item.title);
+    setEditOverview(item.overview);
+    setEditYear(item.releaseYear ? String(item.releaseYear) : '');
+    setEditRuntime(item.runtimeMinutes ? String(item.runtimeMinutes) : '');
+    setEditGenres(item.genres.join(', '));
+    setEditResolution(item.resolution ?? '');
+    setEditStreamUrl(item.storageKey?.startsWith('url:') ? item.storageKey.slice(4) : '');
+    setEditType(item.mediaType);
+  }, [item]);
+
+  useEffect(() => {
+    if (!item) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [item, onClose]);
+
+  if (!item) return null;
+
+  const isShowcase = item.id.startsWith('showcase-');
+  const activeSeason = item.seasons?.find((s) => s.seasonNumber === selectedSeasonNum) ?? item.seasons?.[0];
+  const progress = item.progress;
+  const canResume = Boolean(progress && progress.percentComplete > 1 && progress.percentComplete < 92);
+
+  const metaParts = [
+    item.releaseYear ? String(item.releaseYear) : null,
+    item.contentRating ?? null,
+    item.genres.length > 0 ? item.genres.join(', ') : null,
+    item.mediaType === 'series'
+      ? `${item.seasons?.length ?? 0} Season${(item.seasons?.length ?? 0) === 1 ? '' : 's'}`
+      : formatRuntime(item.runtimeMinutes) || null,
+    item.resolution ?? null,
+  ].filter(Boolean);
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await onEditMetadata(item.id, {
+        title: editTitle.trim() || item.title,
+        overview: editOverview.trim(),
+        releaseYear: editYear ? Number.parseInt(editYear, 10) : null,
+        runtimeMinutes: editRuntime ? Number.parseInt(editRuntime, 10) : null,
+        genres: editGenres
+          .split(',')
+          .map((g) => g.trim())
+          .filter(Boolean),
+        resolution: editResolution.trim() || null,
+        streamUrl: editStreamUrl.trim() || undefined,
+        mediaType: editType,
+      });
+      setEditing(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleAddEp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!epTitle.trim()) return;
+    setSaving(true);
+    try {
+      await onAddEpisode(item.id, {
+        seasonNumber: Number.parseInt(epSeason, 10) || 1,
+        episodeNumber: Number.parseInt(epNumber, 10) || 1,
+        episodeTitle: epTitle.trim(),
+        overview: epOverview.trim(),
+        runtimeMinutes: epRuntime ? Number.parseInt(epRuntime, 10) : null,
+        streamUrl: epUrl.trim() || undefined,
+      });
+      setEpTitle('');
+      setEpOverview('');
+      setEpUrl('');
+      setShowAddEpisode(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 overflow-y-auto bg-black/82 backdrop-blur-sm flex items-start justify-center p-0 sm:p-6 md:p-10"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="detail-title"
+      onClick={onClose}
+    >
+      <div
+        className="relative w-full max-w-4xl bg-[#101014] sm:rounded-2xl overflow-hidden border border-white/10 shadow-2xl my-auto"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close details"
+          className="fixed sm:absolute top-4 right-4 z-20 p-2 rounded-full bg-black/60 hover:bg-black/80 text-white transition-colors cursor-pointer"
+        >
+          <X className="w-5 h-5" />
+        </button>
+
+        {/* Backdrop header */}
+        <div className="relative h-64 sm:h-80 md:h-[360px] bg-[#18181C]">
+          {(item.backdropUrl || item.posterUrl) && (
+            <img
+              src={item.backdropUrl || item.posterUrl || ''}
+              alt={item.title}
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
+          )}
+          <div className="absolute inset-0 bg-gradient-to-t from-[#101014] via-[#101014]/55 to-transparent" />
+          <div className="absolute bottom-0 left-0 right-0 p-6 sm:p-8">
+            <h2
+              id="detail-title"
+              className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white text-balance"
+            >
+              {item.title}
+            </h2>
+            {metaParts.length > 0 && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs sm:text-sm text-[#D4D4D8]">
+                {metaParts.map((part, idx) => (
+                  <React.Fragment key={idx}>
+                    {idx > 0 && <span aria-hidden="true">·</span>}
+                    <span>{part}</span>
+                  </React.Fragment>
+                ))}
+                {item.rating && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums text-[#F4F4F5]">{item.rating} / 10</span>
+                  </>
+                )}
+              </div>
+            )}
+
+            <div className="mt-5 flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => onPlay(item, activeSeason?.episodes?.[0] ?? null)}
+                className="flex items-center gap-2 px-6 py-2.5 rounded-lg bg-[#F4F4F5] hover:bg-white text-[#09090B] text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                {canResume ? 'Resume Playback' : 'Play'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onToggleFavorite(item)}
+                className={`flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  item.isFavorite
+                    ? 'bg-[#E11D48] text-white'
+                    : 'bg-white/12 text-white hover:bg-white/20'
+                }`}
+              >
+                <Heart className={`w-4 h-4 ${item.isFavorite ? 'fill-current' : ''}`} />
+                {item.isFavorite ? 'Favorited' : 'Favorite'}
+              </button>
+
+              {isAuthenticated && !isShowcase && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onAttachMedia(item)}
+                    className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-white/10 hover:bg-white/18 text-sm font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Upload className="w-4 h-4" />
+                    {item.hasPlayableSource ? 'Replace File' : 'Attach Video'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowCollections((v) => !v)}
+                    className="p-2.5 rounded-lg bg-white/10 hover:bg-white/18 text-white transition-colors cursor-pointer"
+                    aria-label="Manage collections"
+                    title="Collections"
+                  >
+                    <FolderPlus className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditing((v) => !v)}
+                    className="p-2.5 rounded-lg bg-white/10 hover:bg-white/18 text-white transition-colors cursor-pointer"
+                    aria-label="Edit metadata"
+                    title="Edit metadata"
+                  >
+                    <Edit3 className="w-4 h-4" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Body */}
+        <div className="p-6 sm:p-8 space-y-6">
+          {showCollections && (
+            <div className="p-4 rounded-xl bg-[#18181C] border border-white/10">
+              <p className="text-xs font-medium text-[#A1A1AA] mb-3">Assign to personal collections</p>
+              {collections.length === 0 ? (
+                <p className="text-sm text-[#71717A]">Create a collection inside My Library first.</p>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {collections.map((col) => {
+                    const included = col.itemIds.includes(item.id);
+                    return (
+                      <button
+                        key={col.id}
+                        type="button"
+                        onClick={() => onToggleCollection(col.id, item.id)}
+                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                          included
+                            ? 'bg-[#E11D48] text-white'
+                            : 'bg-white/8 text-[#D4D4D8] hover:bg-white/15'
+                        }`}
+                      >
+                        {included && <Check className="w-3.5 h-3.5" />}
+                        {col.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {editing ? (
+            <form onSubmit={handleSaveEdit} className="space-y-4 p-5 rounded-xl bg-[#18181C] border border-white/10">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs text-[#A1A1AA] mb-1">Title</label>
+                  <input
+                    required
+                    value={editTitle}
+                    onChange={(e) => setEditTitle(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#A1A1AA] mb-1">Category</label>
+                  <select
+                    value={editType}
+                    onChange={(e) => setEditType(e.target.value as 'movie' | 'series' | 'personal')}
+                    className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
+                  >
+                    <option value="movie">Movie</option>
+                    <option value="series">TV Show</option>
+                    <option value="personal">Personal Video</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-[#A1A1AA] mb-1">Release year</label>
+                  <input
+                    type="number"
+                    value={editYear}
+                    onChange={(e) => setEditYear(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-[#E11D48]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#A1A1AA] mb-1">Duration (minutes)</label>
+                  <input
+                    type="number"
+                    value={editRuntime}
+                    onChange={(e) => setEditRuntime(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-[#E11D48]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#A1A1AA] mb-1">Genres (comma separated)</label>
+                  <input
+                    value={editGenres}
+                    onChange={(e) => setEditGenres(e.target.value)}
+                    placeholder="Sci-Fi, Thriller"
+                    className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#A1A1AA] mb-1">Resolution</label>
+                  <input
+                    value={editResolution}
+                    onChange={(e) => setEditResolution(e.target.value)}
+                    placeholder="4K HDR"
+                    className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs text-[#A1A1AA] mb-1">
+                  Cloud Share Link / Stream URL (Google Drive, Dropbox, MEGA, pCloud, OneDrive, HLS, MP4)
+                </label>
+                <input
+                  value={editStreamUrl}
+                  onChange={(e) => setEditStreamUrl(e.target.value)}
+                  placeholder="https://drive.google.com/file/d/... or Dropbox / MEGA / pCloud / .m3u8"
+                  className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-sm text-white font-mono focus:outline-none focus:border-[#E11D48]"
+                />
+                {editStreamUrl.trim() && (() => {
+                  const detected = parseCloudStreamLink(editStreamUrl);
+                  return (
+                    <p className={`mt-1 text-[11px] ${detected.valid ? 'text-emerald-400' : 'text-[#FDA4AF]'}`}>
+                      {detected.valid
+                        ? `${detected.providerLabel} · ${detected.hint}`
+                        : detected.error}
+                    </p>
+                  );
+                })()}
+              </div>
+              <div>
+                <label className="block text-xs text-[#A1A1AA] mb-1">Description</label>
+                <textarea
+                  rows={3}
+                  value={editOverview}
+                  onChange={(e) => setEditOverview(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
+                />
+              </div>
+              <div className="flex items-center justify-between pt-2">
+                <div>
+                  {confirmDelete ? (
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-[#FDA4AF]">Remove permanently?</span>
+                      <button
+                        type="button"
+                        onClick={() => onDelete(item)}
+                        className="px-3 py-1.5 rounded-lg bg-[#E11D48] text-white text-xs font-semibold cursor-pointer"
+                      >
+                        Confirm Delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDelete(false)}
+                        className="px-2 py-1.5 text-xs text-[#A1A1AA] hover:text-white cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(true)}
+                      className="flex items-center gap-1.5 text-xs text-[#A1A1AA] hover:text-[#FDA4AF] transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Delete title
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditing(false)}
+                    className="px-4 py-2 rounded-lg text-xs text-[#A1A1AA] hover:text-white cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="px-4 py-2 rounded-lg bg-[#F4F4F5] text-[#09090B] text-xs font-semibold hover:bg-white cursor-pointer disabled:opacity-60"
+                  >
+                    {saving ? 'Saving...' : 'Save Changes'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+              <div className="md:col-span-2">
+                <p className="text-sm sm:text-[15px] leading-relaxed text-[#E4E4E7]">
+                  {item.overview || 'No description added yet. Edit metadata to add a synopsis.'}
+                </p>
+                {!item.hasPlayableSource && item.mediaType !== 'series' && (
+                  <p className="mt-4 text-xs text-[#A1A1AA]">
+                    Preview entry · Attach a video file or HTTPS/HLS stream URL to stream directly.
+                  </p>
+                )}
+              </div>
+              <dl className="space-y-2 text-xs border-t md:border-t-0 md:border-l border-white/8 pt-4 md:pt-0 md:pl-6">
+                <div className="flex justify-between gap-2">
+                  <dt className="text-[#71717A]">Source</dt>
+                  <dd className="text-[#E4E4E7] capitalize truncate">{item.serverName || item.metadataSource}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-[#71717A]">Container</dt>
+                  <dd className="font-mono text-[#E4E4E7] uppercase">{item.containerFormat || '—'}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-[#71717A]">Codec</dt>
+                  <dd className="font-mono text-[#E4E4E7]">{item.videoCodec || '—'}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-[#71717A]">Audio</dt>
+                  <dd className="font-mono text-[#E4E4E7]">{item.audioCodec || '—'}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-[#71717A]">File size</dt>
+                  <dd className="font-mono tabular-nums text-[#E4E4E7]">
+                    {item.fileSizeBytes ? formatBytes(item.fileSizeBytes) : 'External / Preview'}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          )}
+
+          {/* Seasons & Episodes */}
+          {item.mediaType === 'series' && (
+            <div className="pt-4 border-t border-white/8">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                <div className="flex items-center gap-2">
+                  <h3 className="font-display text-lg font-bold text-white mr-2">Episodes</h3>
+                  {(item.seasons ?? []).map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => setSelectedSeasonNum(s.seasonNumber)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                        activeSeason?.seasonNumber === s.seasonNumber
+                          ? 'bg-white/15 text-white'
+                          : 'text-[#A1A1AA] hover:text-white hover:bg-white/6'
+                      }`}
+                    >
+                      Season {s.seasonNumber}
+                    </button>
+                  ))}
+                </div>
+                {isAuthenticated && !isShowcase && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAddEpisode((v) => !v)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Episode
+                  </button>
+                )}
+              </div>
+
+              {showAddEpisode && (
+                <form
+                  onSubmit={handleAddEp}
+                  className="mb-4 p-4 rounded-xl bg-[#18181C] border border-white/10 grid grid-cols-1 sm:grid-cols-3 gap-3"
+                >
+                  <input
+                    type="number"
+                    min={1}
+                    value={epSeason}
+                    onChange={(e) => setEpSeason(e.target.value)}
+                    placeholder="Season #"
+                    className="px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono"
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    value={epNumber}
+                    onChange={(e) => setEpNumber(e.target.value)}
+                    placeholder="Episode #"
+                    className="px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono"
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    value={epRuntime}
+                    onChange={(e) => setEpRuntime(e.target.value)}
+                    placeholder="Minutes"
+                    className="px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono"
+                  />
+                  <input
+                    required
+                    value={epTitle}
+                    onChange={(e) => setEpTitle(e.target.value)}
+                    placeholder="Episode title"
+                    className="sm:col-span-2 px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white"
+                  />
+                  <input
+                    value={epUrl}
+                    onChange={(e) => setEpUrl(e.target.value)}
+                    placeholder="Stream URL (optional)"
+                    className="px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono"
+                  />
+                  <textarea
+                    rows={2}
+                    value={epOverview}
+                    onChange={(e) => setEpOverview(e.target.value)}
+                    placeholder="Episode summary"
+                    className="sm:col-span-3 px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white"
+                  />
+                  <div className="sm:col-span-3 flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowAddEpisode(false)}
+                      className="px-3 py-1.5 text-xs text-[#A1A1AA] hover:text-white cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={saving}
+                      className="px-4 py-1.5 rounded-lg bg-[#F4F4F5] text-[#09090B] text-xs font-semibold cursor-pointer"
+                    >
+                      Save Episode
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className="divide-y divide-white/8">
+                {(activeSeason?.episodes ?? []).length === 0 ? (
+                  <p className="py-6 text-sm text-[#71717A]">
+                    No episodes added yet. Add your first season and episode above.
+                  </p>
+                ) : (
+                  (activeSeason?.episodes ?? []).map((ep) => (
+                    <div
+                      key={ep.id}
+                      className="py-3.5 flex items-center gap-4 group/ep hover:bg-white/[0.03] px-2 rounded-lg transition-colors"
+                    >
+                      <span className="font-mono tabular-nums text-sm text-[#71717A] w-7 shrink-0 text-center">
+                        {String(ep.episodeNumber).padStart(2, '0')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onPlay(item, ep)}
+                        className="relative w-28 sm:w-36 aspect-video rounded-lg overflow-hidden bg-[#18181C] shrink-0 cursor-pointer"
+                      >
+                        {(ep.stillUrl || item.backdropUrl || item.posterUrl) && (
+                          <img
+                            src={ep.stillUrl || item.backdropUrl || item.posterUrl || ''}
+                            alt={ep.title}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        )}
+                        <div className="absolute inset-0 bg-black/35 group-hover/ep:bg-black/50 flex items-center justify-center transition-colors">
+                          <Play className="w-5 h-5 text-white fill-white" />
+                        </div>
+                        {ep.progress && ep.progress.percentComplete > 1 && (
+                          <div className="absolute bottom-0 left-0 right-0 h-1 bg-white/20">
+                            <div
+                              className="h-full bg-[#E11D48]"
+                              style={{ width: `${Math.min(100, ep.progress.percentComplete)}%` }}
+                            />
+                          </div>
+                        )}
+                      </button>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onPlay(item, ep)}
+                            className="text-left font-medium text-sm text-white hover:underline truncate cursor-pointer"
+                          >
+                            {ep.title}
+                          </button>
+                          {ep.runtimeMinutes && (
+                            <span className="font-mono tabular-nums text-xs text-[#A1A1AA] shrink-0">
+                              {ep.runtimeMinutes}m
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-[#A1A1AA] line-clamp-2 mt-1">{ep.overview}</p>
+                      </div>
+                      {isAuthenticated && !isShowcase && (
+                        <button
+                          type="button"
+                          onClick={() => onAttachMedia(item, ep)}
+                          title="Upload episode video"
+                          aria-label={`Upload video for ${ep.title}`}
+                          className="p-2 rounded-lg text-[#71717A] hover:text-white hover:bg-white/10 transition-colors cursor-pointer shrink-0"
+                        >
+                          <Upload className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
