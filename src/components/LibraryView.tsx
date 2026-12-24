@@ -9,7 +9,7 @@ interface LibraryViewProps {
   collections: CollectionDTO[];
   uploads: UploadJobDTO[];
   isAuthenticated: boolean;
-  initialFilter?: 'all' | 'movie' | 'series' | 'personal' | 'favorites';
+  initialFilter?: 'all' | 'movie' | 'series' | 'personal' | 'public' | 'favorites';
   heading?: string;
   onSelect: (item: MediaItemDTO) => void;
   onPlay: (item: MediaItemDTO) => void;
@@ -35,7 +35,7 @@ export function LibraryView({
   onDeleteCollection,
   onOpenAuth,
 }: LibraryViewProps) {
-  const [filter, setFilter] = useState<'all' | 'movie' | 'series' | 'personal' | 'favorites'>(initialFilter);
+  const [filter, setFilter] = useState<'all' | 'movie' | 'series' | 'personal' | 'public' | 'favorites'>(initialFilter);
   const [query, setQuery] = useState('');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
   const [showNewCollection, setShowNewCollection] = useState(false);
@@ -54,6 +54,7 @@ export function LibraryView({
       if (filter === 'movie' && item.mediaType !== 'movie') return false;
       if (filter === 'series' && item.mediaType !== 'series') return false;
       if (filter === 'personal' && item.mediaType !== 'personal') return false;
+      if (filter === 'public' && !item.isPublic) return false;
       if (filter === 'favorites' && !item.isFavorite) return false;
       if (selectedGenre !== 'all' && !item.genres.includes(selectedGenre)) return false;
       if (q) {
@@ -116,6 +117,7 @@ export function LibraryView({
               { id: 'movie', label: 'Movies' },
               { id: 'series', label: 'TV Shows' },
               { id: 'personal', label: 'Personal' },
+              { id: 'public', label: 'Public' },
               { id: 'favorites', label: 'Favorites' },
             ] as const
           ).map((tab) => (

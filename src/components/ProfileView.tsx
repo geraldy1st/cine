@@ -1,21 +1,28 @@
 import React, { useEffect, useState } from 'react';
 import { LogOut, Shield, User } from 'lucide-react';
-import type { UserPreferences, UserProfile } from '../types/media.ts';
+import type { MediaServerDTO, UserPreferences, UserProfile } from '../types/media.ts';
+import { ServerHubView } from './ServerHubView.tsx';
 
 interface ProfileViewProps {
   user: UserProfile | null;
+  servers: MediaServerDTO[];
   onOpenAuth: () => void;
   onOpenAdmin: () => void;
   onSignOut: () => Promise<void>;
   onSaveProfile: (displayName: string, preferences: UserPreferences) => Promise<void>;
+  onRefreshServers: () => Promise<void>;
+  onToast: (message: string, tone?: 'ok' | 'error') => void;
 }
 
 export function ProfileView({
   user,
+  servers,
   onOpenAuth,
   onOpenAdmin,
   onSignOut,
   onSaveProfile,
+  onRefreshServers,
+  onToast,
 }: ProfileViewProps) {
   const [displayName, setDisplayName] = useState(user?.displayName ?? '');
   const [prefs, setPrefs] = useState<UserPreferences>(
@@ -64,7 +71,7 @@ export function ProfileView({
   };
 
   return (
-    <div className="max-w-3xl mx-auto px-5 md:px-10 pt-24 pb-28 space-y-8">
+    <div className="max-w-5xl mx-auto px-5 md:px-10 pt-24 pb-28 space-y-10">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/8 pb-6">
         <div className="flex items-center gap-4">
           {user.avatarUrl ? (
@@ -194,6 +201,17 @@ export function ProfileView({
           </button>
         </div>
       </form>
+
+      <section className="p-6 rounded-2xl bg-[#121215] border border-white/8">
+        <ServerHubView
+          embedded
+          servers={servers}
+          isAuthenticated={Boolean(user)}
+          onOpenAuth={onOpenAuth}
+          onRefresh={onRefreshServers}
+          onToast={onToast}
+        />
+      </section>
     </div>
   );
 }

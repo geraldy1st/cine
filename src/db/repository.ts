@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   auditLogs,
@@ -405,58 +405,85 @@ export async function seedStarterCatalogIfEmpty(userId: string) {
   }
 }
 
-export async function getUserLibraryPayload(userId: string) {
+export async function getUserLibraryPayload(userId: string, isAdmin = false) {
   try {
-    const [items, serverRows, favRows, progressRows, seasonRows, episodeRows, trackRows, collRows, collItemRows, uploadRows] =
-      await Promise.all([
-        db
-          .select()
-          .from(mediaItems)
-          .where(eq(mediaItems.userId, userId))
-          .orderBy(desc(mediaItems.createdAt)),
-        db
-          .select({
-            id: mediaServers.id,
-            name: mediaServers.name,
-            serverType: mediaServers.serverType,
-            baseUrl: mediaServers.baseUrl,
-            encryptedCredentials: mediaServers.encryptedCredentials,
-            isActive: mediaServers.isActive,
-            lastStatus: mediaServers.lastStatus,
-            lastError: mediaServers.lastError,
-            lastSyncAt: mediaServers.lastSyncAt,
-            libraryCount: mediaServers.libraryCount,
-            createdAt: mediaServers.createdAt,
-          })
-          .from(mediaServers)
-          .where(eq(mediaServers.userId, userId))
-          .orderBy(desc(mediaServers.createdAt)),
-        db.select().from(favorites).where(eq(favorites.userId, userId)),
-        db
-          .select()
-          .from(watchProgress)
-          .where(eq(watchProgress.userId, userId))
-          .orderBy(desc(watchProgress.lastWatchedAt)),
-        db.select().from(seasons).orderBy(seasons.seasonNumber),
-        db.select().from(episodes).orderBy(episodes.episodeNumber),
-        db.select().from(mediaTracks),
-        db
-          .select()
-          .from(collections)
-          .where(eq(collections.userId, userId))
-          .orderBy(desc(collections.createdAt)),
-        db.select().from(collectionItems).orderBy(collectionItems.sortOrder),
-        db
-          .select()
-          .from(uploadJobs)
-          .where(eq(uploadJobs.userId, userId))
-          .orderBy(desc(uploadJobs.createdAt))
-          .limit(30),
-      ]);
+    const items = await db
+      .select()
+      .from(mediaItems)
+      .where(or(eq(mediaItems.userId, userId), eq(mediaItems.isPublic, true)))
+      .orderBy(desc(mediaItems.createdAt));
 
-    const itemIds = new Set(items.map((i) => i.id));
+    const itemIdsList = items.map((i) => i.id);
+    const ownerIdsList = [...new Set(items.map((i) => i.userId))];
+
+    const [
+      serverRows,
+      favRows,
+      progressRows,
+      seasonRows,
+      episodeRows,
+      trackRows,
+      collRows,
+      collItemRows,
+      uploadRows,
+      ownerRows,
+    ] = await Promise.all([
+      db
+        .select({
+          id: mediaServers.id,
+          name: mediaServers.name,
+          serverType: mediaServers.serverType,
+          baseUrl: mediaServers.baseUrl,
+          encryptedCredentials: mediaServers.encryptedCredentials,
+          isActive: mediaServers.isActive,
+          lastStatus: mediaServers.lastStatus,
+          lastError: mediaServers.lastError,
+          lastSyncAt: mediaServers.lastSyncAt,
+          libraryCount: mediaServers.libraryCount,
+          createdAt: mediaServers.createdAt,
+        })
+        .from(mediaServers)
+        .where(eq(mediaServers.userId, userId))
+        .orderBy(desc(mediaServers.createdAt)),
+      db.select().from(favorites).where(eq(favorites.userId, userId)),
+      db
+        .select()
+        .from(watchProgress)
+        .where(eq(watchProgress.userId, userId))
+        .orderBy(desc(watchProgress.lastWatchedAt)),
+      itemIdsList.length > 0
+        ? db.select().from(seasons).where(inArray(seasons.seriesId, itemIdsList)).orderBy(seasons.seasonNumber)
+        : Promise.resolve([]),
+      itemIdsList.length > 0
+        ? db.select().from(episodes).where(inArray(episodes.seriesId, itemIdsList)).orderBy(episodes.episodeNumber)
+        : Promise.resolve([]),
+      itemIdsList.length > 0
+        ? db.select().from(mediaTracks).where(inArray(mediaTracks.mediaItemId, itemIdsList))
+        : Promise.resolve([]),
+      db
+        .select()
+        .from(collections)
+        .where(eq(collections.userId, userId))
+        .orderBy(desc(collections.createdAt)),
+      db.select().from(collectionItems).orderBy(collectionItems.sortOrder),
+      db
+        .select()
+        .from(uploadJobs)
+        .where(eq(uploadJobs.userId, userId))
+        .orderBy(desc(uploadJobs.createdAt))
+        .limit(30),
+      ownerIdsList.length > 0
+        ? db
+            .select({ id: users.id, displayName: users.displayName })
+            .from(users)
+            .where(inArray(users.id, ownerIdsList))
+        : Promise.resolve([]),
+    ]);
+
+    const itemIds = new Set(itemIdsList);
     const favSet = new Set(favRows.map((f) => f.mediaItemId));
     const serverMap = new Map(serverRows.map((s) => [s.id, s]));
+    const ownerNameMap = new Map(ownerRows.map((u) => [u.id, u.displayName]));
 
     const progressByItem = new Map<string, (typeof progressRows)[number]>();
     const progressByEp = new Map<string, (typeof progressRows)[number]>();
@@ -497,7 +524,7 @@ export async function getUserLibraryPayload(userId: string) {
                 videoCodec: e.videoCodec,
                 containerFormat: e.containerFormat,
                 fileSizeBytes: e.fileSizeBytes,
-                storageKey: e.storageKey,
+                storageKey: item.userId === userId || isAdmin ? e.storageKey : null,
                 airDate: e.airDate,
                 progress: epProg
                   ? {
@@ -518,13 +545,14 @@ export async function getUserLibraryPayload(userId: string) {
       const prog = progressByItem.get(item.id);
       const itemTracks = trackRows.filter((t) => t.mediaItemId === item.id);
 
+      const isOwner = item.userId === userId;
       return {
         id: item.id,
         userId: item.userId,
-        serverId: item.serverId,
-        serverName: server?.name ?? null,
-        serverType: server?.serverType ?? null,
-        externalId: item.externalId,
+        serverId: isOwner ? item.serverId : null,
+        serverName: isOwner ? server?.name ?? null : 'Shared Library',
+        serverType: isOwner ? server?.serverType ?? null : null,
+        externalId: isOwner ? item.externalId : null,
         mediaType: item.mediaType,
         title: item.title,
         originalTitle: item.originalTitle,
@@ -543,8 +571,11 @@ export async function getUserLibraryPayload(userId: string) {
         audioCodec: item.audioCodec,
         containerFormat: item.containerFormat,
         fileSizeBytes: item.fileSizeBytes,
-        storageKey: item.storageKey,
+        storageKey: isOwner || isAdmin ? item.storageKey : null,
         isFeatured: item.isFeatured,
+        isPublic: Boolean(item.isPublic),
+        canEdit: isOwner || isAdmin,
+        ownerName: isOwner ? 'You' : ownerNameMap.get(item.userId) ?? 'Community Member',
         metadataSource: item.metadataSource,
         isFavorite: favSet.has(item.id),
         hasPlayableSource: Boolean(item.storageKey && item.storageKey.trim().length > 0),
@@ -636,6 +667,7 @@ export async function createMediaItemRecord(input: {
   fileSizeBytes?: number | null;
   storageKey?: string | null;
   isFeatured?: boolean;
+  isPublic?: boolean;
   metadataSource?: MetadataSource;
 }) {
   try {
@@ -663,6 +695,7 @@ export async function createMediaItemRecord(input: {
         fileSizeBytes: input.fileSizeBytes ?? null,
         storageKey: input.storageKey ?? null,
         isFeatured: Boolean(input.isFeatured),
+        isPublic: Boolean(input.isPublic),
         metadataSource: input.metadataSource ?? 'manual',
       })
       .returning();
@@ -693,6 +726,7 @@ export async function updateMediaItemRecord(
     containerFormat: string | null;
     storageKey: string | null;
     isFeatured: boolean;
+    isPublic: boolean;
   }>,
 ) {
   try {
@@ -748,6 +782,35 @@ export async function getOwnedEpisode(userId: string, episodeId: string, isAdmin
     return match.episode;
   } catch (error) {
     wrapDbError('getOwnedEpisode', error);
+  }
+}
+
+export async function getAccessibleMediaItem(userId: string, itemId: string, isAdmin = false) {
+  try {
+    const whereClause = isAdmin
+      ? eq(mediaItems.id, itemId)
+      : and(eq(mediaItems.id, itemId), or(eq(mediaItems.userId, userId), eq(mediaItems.isPublic, true)));
+    const [row] = await db.select().from(mediaItems).where(whereClause).limit(1);
+    return row ?? null;
+  } catch (error) {
+    wrapDbError('getAccessibleMediaItem', error);
+  }
+}
+
+export async function getAccessibleEpisode(userId: string, episodeId: string, isAdmin = false) {
+  try {
+    const rows = await db
+      .select({ episode: episodes, ownerId: mediaItems.userId, isPublic: mediaItems.isPublic })
+      .from(episodes)
+      .innerJoin(mediaItems, eq(episodes.seriesId, mediaItems.id))
+      .where(eq(episodes.id, episodeId))
+      .limit(1);
+    const match = rows[0];
+    if (!match) return null;
+    if (!isAdmin && match.ownerId !== userId && !match.isPublic) return null;
+    return match.episode;
+  } catch (error) {
+    wrapDbError('getAccessibleEpisode', error);
   }
 }
 

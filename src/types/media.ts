@@ -103,6 +103,9 @@ export interface MediaItemDTO {
   fileSizeBytes: number | null;
   storageKey: string | null;
   isFeatured: boolean;
+  isPublic?: boolean;
+  canEdit?: boolean;
+  ownerName?: string | null;
   metadataSource: MetadataSource;
   isFavorite?: boolean;
   progress?: WatchProgressDTO | null;
@@ -212,4 +215,4 @@ export interface AdminOverviewDTO {
   }>;
 }
 
-export type AppView = 'home' | 'movies' | 'series' | 'library' | 'servers' | 'profile' | 'admin';
+export type AppView = 'home' | 'movies' | 'series' | 'library' | 'profile' | 'admin';

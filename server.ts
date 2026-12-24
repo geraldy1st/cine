@@ -1,11 +1,18 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import multer from 'multer';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
+import { WebSocketServer, WebSocket } from 'ws';
+import { Modality, type LiveServerMessage } from '@google/genai';
+
+const execFileAsync = promisify(execFile);
 import { eq } from 'drizzle-orm';
 import { createServer as createViteServer } from 'vite';
 import { db } from './src/db/index.ts';
@@ -22,6 +29,8 @@ import {
   deleteMediaItemRecord,
   deleteMediaServerRecord,
   deleteSubtitleTrackRecord,
+  getAccessibleEpisode,
+  getAccessibleMediaItem,
   getAdminOverview,
   getOwnedEpisode,
   getOwnedMediaItem,
@@ -51,6 +60,15 @@ import {
 } from './src/lib/security.ts';
 import { syncServerLibrary, testServerConnection, type ServerCredentials } from './src/lib/server-connectors.ts';
 import { parseCloudStreamLink } from './src/lib/cloud-links.ts';
+import { adminAuth } from './src/lib/firebase-admin.ts';
+import { getOrCreateUser } from './src/db/repository.ts';
+import { isGeminiConfigured, liveAi } from './src/lib/gemini.ts';
+import {
+  buildVttFromLiveCaptions,
+  generateSubtitlesFromVideo,
+  PRESET_VOICE_ALLOWLIST,
+  SUBTITLE_LANGUAGE_NAMES,
+} from './src/lib/ai-subtitles.ts';
 
 async function resolvePcloudDirectUrl(
   code: string,
@@ -105,7 +123,7 @@ async function resolveKdriveDirectUrl(
         return {
           error:
             metaRes.status === 401 || metaRes.status === 403
-              ? 'This kDrive share link requires a password or has expired. Remove the password or connect kDrive via WebDAV in My Server.'
+              ? 'This kDrive share link requires a password or has expired. Remove the password or connect kDrive via WebDAV in Profile > My Servers.'
               : 'Could not reach this Infomaniak kDrive share link. Confirm the link is still active.',
         };
       }
@@ -166,7 +184,7 @@ async function resolveKdriveDirectUrl(
 
     return {
       error:
-        'Could not obtain a direct video stream from Infomaniak kDrive. Verify the link allows downloads, is not password-protected, or connect kDrive via WebDAV in My Server.',
+        'Could not obtain a direct video stream from Infomaniak kDrive. Verify the link allows downloads, is not password-protected, or connect kDrive via WebDAV in Profile > My Servers.',
     };
   } catch {
     return { error: 'Timed out while resolving the Infomaniak kDrive share link.' };
@@ -175,7 +193,133 @@ async function resolveKdriveDirectUrl(
   }
 }
 
-async function resolveStreamThumbnail(rawUrl: string): Promise<{ thumbnailUrl: string | null; suggestedTitle?: string }> {
+function formatVideoResolution(width?: number, height?: number): string | null {
+  if (!width && !height) return null;
+  const w = width ?? 0;
+  const h = height ?? 0;
+  if (w >= 3800 || h >= 2000) return '4K';
+  if (w >= 1900 || h >= 1000) return '1080p';
+  if (w >= 1200 || h >= 700) return '720p';
+  return h > 0 ? `${h}p` : null;
+}
+
+interface ProbedMediaInfo {
+  durationSeconds: number | null;
+  durationMinutes: number | null;
+  resolution: string | null;
+  videoCodec: string | null;
+  audioCodec: string | null;
+}
+
+async function probeVideoMetadata(targetPathOrUrl: string, timeoutMs = 8000): Promise<ProbedMediaInfo> {
+  const empty: ProbedMediaInfo = {
+    durationSeconds: null,
+    durationMinutes: null,
+    resolution: null,
+    videoCodec: null,
+    audioCodec: null,
+  };
+  try {
+    const isRemote = targetPathOrUrl.startsWith('http://') || targetPathOrUrl.startsWith('https://');
+    if (isRemote && !sanitizeBaseUrl(targetPathOrUrl, 'webdav').valid) {
+      return empty;
+    }
+    const args = isRemote
+      ? [
+          '-v',
+          'quiet',
+          '-rw_timeout',
+          String(timeoutMs * 1000),
+          '-print_format',
+          'json',
+          '-show_format',
+          '-show_streams',
+          targetPathOrUrl,
+        ]
+      : [
+          '-v',
+          'quiet',
+          '-print_format',
+          'json',
+          '-show_format',
+          '-show_streams',
+          targetPathOrUrl,
+        ];
+
+    const { stdout } = await execFileAsync('ffprobe', args, {
+      timeout: timeoutMs,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    const parsed = JSON.parse(stdout) as {
+      format?: { duration?: string | number };
+      streams?: Array<{
+        codec_type?: string;
+        codec_name?: string;
+        width?: number;
+        height?: number;
+        duration?: string | number;
+      }>;
+    };
+    const videoStream = parsed.streams?.find((s) => s.codec_type === 'video');
+    const audioStream = parsed.streams?.find((s) => s.codec_type === 'audio');
+    const rawDuration =
+      parsed.format?.duration !== undefined
+        ? Number(parsed.format.duration)
+        : videoStream?.duration !== undefined
+          ? Number(videoStream.duration)
+          : NaN;
+    const durationSeconds = Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration) : null;
+    const durationMinutes =
+      durationSeconds !== null ? Math.max(1, Math.round(durationSeconds / 60)) : null;
+
+    return {
+      durationSeconds,
+      durationMinutes,
+      resolution: formatVideoResolution(videoStream?.width, videoStream?.height),
+      videoCodec: videoStream?.codec_name ? videoStream.codec_name.toUpperCase().slice(0, 24) : null,
+      audioCodec: audioStream?.codec_name ? audioStream.codec_name.toUpperCase().slice(0, 24) : null,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+async function extractPosterFrame(videoPath: string, durationSeconds: number | null): Promise<string | null> {
+  const filename = `${crypto.randomUUID()}.jpg`;
+  const target = path.resolve(POSTER_DIR, filename);
+  if (!target.startsWith(POSTER_DIR + path.sep)) return null;
+  const seekSec = durationSeconds && durationSeconds > 6 ? '3' : '0';
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      ['-y', '-ss', seekSec, '-i', videoPath, '-frames:v', '1', '-q:v', '4', target],
+      { timeout: 10000 },
+    );
+    if (fs.existsSync(target) && fs.statSync(target).size > 0) {
+      return `/api/posters/${filename}`;
+    }
+  } catch {
+    if (fs.existsSync(target)) {
+      try {
+        fs.unlinkSync(target);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
+  return null;
+}
+
+interface ResolvedStreamMetadata {
+  thumbnailUrl: string | null;
+  suggestedTitle?: string;
+  durationMinutes?: number | null;
+  resolution?: string | null;
+  videoCodec?: string | null;
+  audioCodec?: string | null;
+}
+
+async function resolveStreamMetadata(rawUrl: string): Promise<ResolvedStreamMetadata> {
   const parsed = parseCloudStreamLink(rawUrl);
   if (!parsed.valid) return { thumbnailUrl: null };
 
@@ -185,27 +329,63 @@ async function resolveStreamThumbnail(rawUrl: string): Promise<{ thumbnailUrl: s
   try {
     if (parsed.provider === 'youtube' && parsed.fileId) {
       const maxRes = `https://i.ytimg.com/vi/${encodeURIComponent(parsed.fileId)}/maxresdefault.jpg`;
-      try {
-        const head = await fetch(maxRes, { method: 'HEAD', signal: controller.signal });
-        if (head.ok) {
-          return { thumbnailUrl: maxRes };
-        }
-      } catch {
-        // Fallback to hqdefault below
+      let thumbnailUrl =
+        parsed.thumbnailUrl ?? `https://i.ytimg.com/vi/${encodeURIComponent(parsed.fileId)}/hqdefault.jpg`;
+      let durationMinutes: number | null = null;
+      let suggestedTitle: string | undefined;
+
+      const [headRes, watchRes] = await Promise.allSettled([
+        fetch(maxRes, { method: 'HEAD', signal: controller.signal }),
+        fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(parsed.fileId)}`, {
+          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Cinevault/1.0)' },
+          signal: controller.signal,
+        }),
+      ]);
+
+      if (headRes.status === 'fulfilled' && headRes.value.ok) {
+        thumbnailUrl = maxRes;
       }
-      return {
-        thumbnailUrl:
-          parsed.thumbnailUrl ?? `https://i.ytimg.com/vi/${encodeURIComponent(parsed.fileId)}/hqdefault.jpg`,
-      };
+      if (watchRes.status === 'fulfilled' && watchRes.value.ok) {
+        const html = await watchRes.value.text();
+        const lenMatch = html.match(/"lengthSeconds":"(\d+)"/) ?? html.match(/"approxDurationMs":"(\d+)"/);
+        if (lenMatch?.[1]) {
+          const rawVal = Number.parseInt(lenMatch[1], 10);
+          const sec = lenMatch[0].includes('approxDurationMs') ? rawVal / 1000 : rawVal;
+          if (Number.isFinite(sec) && sec > 0) {
+            durationMinutes = Math.max(1, Math.round(sec / 60));
+          }
+        }
+        const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+        if (titleMatch?.[1]) {
+          const cleaned = titleMatch[1].replace(/\s*-\s*YouTube\s*$/i, '').trim();
+          if (cleaned) suggestedTitle = cleaned;
+        }
+      }
+      return { thumbnailUrl, durationMinutes, suggestedTitle };
     }
 
     if (parsed.provider === 'vimeo' && parsed.fileId) {
       const oembedUrl = `https://vimeo.com/api/oembed.json?url=${encodeURIComponent(`https://vimeo.com/${parsed.fileId}`)}`;
       const res = await fetch(oembedUrl, { signal: controller.signal });
       if (res.ok) {
-        const data = (await res.json()) as { thumbnail_url?: string; title?: string };
+        const data = (await res.json()) as {
+          thumbnail_url?: string;
+          title?: string;
+          duration?: number;
+          width?: number;
+          height?: number;
+        };
         const thumb = data.thumbnail_url && isSafeMediaUrl(data.thumbnail_url) ? data.thumbnail_url : null;
-        return { thumbnailUrl: thumb, suggestedTitle: data.title };
+        const durationMinutes =
+          typeof data.duration === 'number' && data.duration > 0
+            ? Math.max(1, Math.round(data.duration / 60))
+            : null;
+        return {
+          thumbnailUrl: thumb,
+          suggestedTitle: data.title,
+          durationMinutes,
+          resolution: formatVideoResolution(data.width, data.height),
+        };
       }
       return { thumbnailUrl: null };
     }
@@ -213,6 +393,7 @@ async function resolveStreamThumbnail(rawUrl: string): Promise<{ thumbnailUrl: s
     if (parsed.provider === 'kdrive' && parsed.kdriveDriveId && parsed.kdriveShareToken) {
       let targetFileId = parsed.fileId;
       let suggestedTitle: string | undefined;
+      let hasThumbnail = true;
       const base = `https://kdrive.infomaniak.com/2/app/${encodeURIComponent(parsed.kdriveDriveId)}/share/${encodeURIComponent(parsed.kdriveShareToken)}`;
       if (!targetFileId) {
         const metaRes = await fetch(`${base}/files`, { signal: controller.signal });
@@ -230,18 +411,62 @@ async function resolveStreamThumbnail(rawUrl: string): Promise<{ thumbnailUrl: s
               suggestedTitle = metaJson.data.name.replace(/\.[^.]+$/, '');
             }
             if (metaJson.data.has_thumbnail === false) {
-              return { thumbnailUrl: null, suggestedTitle };
+              hasThumbnail = false;
             }
           }
         }
       }
-      if (targetFileId) {
+      let probed: ProbedMediaInfo = {
+        durationSeconds: null,
+        durationMinutes: null,
+        resolution: null,
+        videoCodec: null,
+        audioCodec: null,
+      };
+      const resolvedKdrive = await resolveKdriveDirectUrl(
+        parsed.kdriveDriveId,
+        parsed.kdriveShareToken,
+        targetFileId,
+      );
+      if ('url' in resolvedKdrive) {
+        probed = await probeVideoMetadata(resolvedKdrive.url, 4500);
+      }
+      return {
+        thumbnailUrl:
+          hasThumbnail && targetFileId
+            ? `${base}/files/${encodeURIComponent(targetFileId)}/thumbnail`
+            : null,
+        suggestedTitle,
+        durationMinutes: probed.durationMinutes,
+        resolution: probed.resolution,
+        videoCodec: probed.videoCodec,
+        audioCodec: probed.audioCodec,
+      };
+    }
+
+    if (parsed.provider === 'pcloud' && parsed.fileId && parsed.needsServerResolve) {
+      const directUrl = await resolvePcloudDirectUrl(parsed.fileId, parsed.pcloudRegion);
+      if (directUrl) {
+        const probed = await probeVideoMetadata(directUrl, 4500);
         return {
-          thumbnailUrl: `${base}/files/${encodeURIComponent(targetFileId)}/thumbnail`,
-          suggestedTitle,
+          thumbnailUrl: null,
+          durationMinutes: probed.durationMinutes,
+          resolution: probed.resolution,
+          videoCodec: probed.videoCodec,
+          audioCodec: probed.audioCodec,
         };
       }
-      return { thumbnailUrl: null, suggestedTitle };
+    }
+
+    if (parsed.renderMode === 'video' || parsed.renderMode === 'hls') {
+      const probed = await probeVideoMetadata(parsed.playbackUrl, 4500);
+      return {
+        thumbnailUrl: parsed.thumbnailUrl && isSafeMediaUrl(parsed.thumbnailUrl) ? parsed.thumbnailUrl : null,
+        durationMinutes: probed.durationMinutes,
+        resolution: probed.resolution,
+        videoCodec: probed.videoCodec,
+        audioCodec: probed.audioCodec,
+      };
     }
 
     if (parsed.thumbnailUrl && isSafeMediaUrl(parsed.thumbnailUrl)) {
@@ -302,6 +527,14 @@ const uploadLimiter = rateLimit({
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   message: { error: 'Upload limit reached. Please wait a few minutes before uploading more files.' },
+});
+
+const aiSubtitleLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  limit: 12,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'AI subtitle generation limit reached. Please try again in a few minutes.' },
 });
 
 app.use('/api', apiLimiter);
@@ -453,6 +686,10 @@ const createMediaSchema = z.object({
   containerFormat: z.string().max(16).nullable().optional(),
   streamUrl: z.string().max(1500).nullable().optional(),
   isFeatured: z.boolean().optional(),
+  isPublic: z.boolean().optional(),
+  seasonNumber: z.number().int().min(1).max(100).optional(),
+  episodeNumber: z.number().int().min(1).max(500).optional(),
+  episodeTitle: z.string().trim().max(200).optional(),
 });
 
 const updateMediaSchema = createMediaSchema.partial();
@@ -564,7 +801,7 @@ app.patch('/api/me', requireAuth, async (req: AuthRequest, res: Response) => {
 // Full library payload for current user
 app.get('/api/library', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const data = await getUserLibraryPayload(req.dbUser!.id);
+    const data = await getUserLibraryPayload(req.dbUser!.id, req.dbUser!.role === 'admin');
     res.json(data);
   } catch {
     res.status(500).json({ error: 'Unable to load your media library.' });
@@ -579,7 +816,7 @@ app.post('/api/links/preview', requireAuth, async (req: AuthRequest, res: Respon
     res.status(400).json({ error: parsed.error || 'Enter a valid stream link.' });
     return;
   }
-  const resolved = await resolveStreamThumbnail(url);
+  const resolved = await resolveStreamMetadata(url);
   res.json({
     provider: parsed.provider,
     providerLabel: parsed.providerLabel,
@@ -587,6 +824,10 @@ app.post('/api/links/preview', requireAuth, async (req: AuthRequest, res: Respon
     hint: parsed.hint,
     thumbnailUrl: resolved.thumbnailUrl,
     suggestedTitle: resolved.suggestedTitle ?? null,
+    durationMinutes: resolved.durationMinutes ?? null,
+    resolution: resolved.resolution ?? null,
+    videoCodec: resolved.videoCodec ?? null,
+    audioCodec: resolved.audioCodec ?? null,
   });
 });
 
@@ -613,30 +854,63 @@ app.post('/api/media', requireAuth, async (req: AuthRequest, res: Response) => {
   }
   try {
     let resolvedPosterUrl = d.posterUrl ?? null;
-    if (!resolvedPosterUrl && d.streamUrl) {
-      const thumb = await resolveStreamThumbnail(d.streamUrl);
-      resolvedPosterUrl = thumb.thumbnailUrl;
+    let resolvedRuntimeMinutes = d.runtimeMinutes ?? null;
+    let resolvedResolution = d.resolution ?? null;
+    let resolvedVideoCodec = d.videoCodec ?? null;
+    let resolvedAudioCodec: string | null = null;
+
+    if (d.streamUrl && (!resolvedPosterUrl || !resolvedRuntimeMinutes || !resolvedResolution || !resolvedVideoCodec)) {
+      const meta = await resolveStreamMetadata(d.streamUrl);
+      if (!resolvedPosterUrl) resolvedPosterUrl = meta.thumbnailUrl;
+      if (!resolvedRuntimeMinutes && meta.durationMinutes) resolvedRuntimeMinutes = meta.durationMinutes;
+      if (!resolvedResolution && meta.resolution) resolvedResolution = meta.resolution;
+      if (!resolvedVideoCodec && meta.videoCodec) resolvedVideoCodec = meta.videoCodec;
+      if (meta.audioCodec) resolvedAudioCodec = meta.audioCodec;
     }
+
     const item = await createMediaItemRecord({
       userId: req.dbUser!.id,
       mediaType: d.mediaType,
       title: d.title,
       overview: d.overview,
       releaseYear: d.releaseYear ?? null,
-      runtimeMinutes: d.runtimeMinutes ?? null,
+      runtimeMinutes: resolvedRuntimeMinutes,
       rating: d.rating ?? null,
       contentRating: d.contentRating ?? null,
       genres: cleanedGenres,
       language: d.language,
       posterUrl: resolvedPosterUrl,
       backdropUrl: d.backdropUrl ?? resolvedPosterUrl ?? null,
-      resolution: d.resolution ?? null,
-      videoCodec: d.videoCodec ?? null,
+      resolution: resolvedResolution,
+      videoCodec: resolvedVideoCodec,
+      audioCodec: resolvedAudioCodec,
       containerFormat: d.containerFormat ?? null,
       storageKey: d.streamUrl ? `url:${d.streamUrl}` : null,
       isFeatured: d.isFeatured,
+      isPublic: Boolean(d.isPublic),
       metadataSource: 'manual',
     });
+
+    if (
+      d.streamUrl &&
+      (d.mediaType === 'series' || (d.mediaType === 'personal' && (d.seasonNumber || d.episodeNumber)))
+    ) {
+      await createSeasonAndEpisode({
+        userId: req.dbUser!.id,
+        isAdmin: req.dbUser!.role === 'admin',
+        seriesId: item.id,
+        seasonNumber: d.seasonNumber ?? 1,
+        episodeNumber: d.episodeNumber ?? 1,
+        episodeTitle: d.episodeTitle?.trim() || `${d.title} · Episode ${d.episodeNumber ?? 1}`,
+        overview: d.overview,
+        runtimeMinutes: resolvedRuntimeMinutes,
+        resolution: resolvedResolution,
+        stillUrl: resolvedPosterUrl,
+        containerFormat: d.containerFormat ?? 'mp4',
+        storageKey: `url:${d.streamUrl}`,
+      });
+    }
+
     await logAudit({
       actorUserId: req.dbUser!.id,
       action: 'media.create',
@@ -680,6 +954,12 @@ app.patch('/api/media/:id', requireAuth, async (req: AuthRequest, res: Response)
     delete updates['streamUrl'];
     if (d.streamUrl !== undefined) {
       updates['storageKey'] = d.streamUrl ? `url:${d.streamUrl}` : null;
+      if (d.streamUrl && (!d.runtimeMinutes || !d.resolution)) {
+        const meta = await resolveStreamMetadata(d.streamUrl);
+        if (!d.runtimeMinutes && meta.durationMinutes) updates['runtimeMinutes'] = meta.durationMinutes;
+        if (!d.resolution && meta.resolution) updates['resolution'] = meta.resolution;
+        if (meta.videoCodec) updates['videoCodec'] = meta.videoCodec;
+      }
     }
     if (d.posterUrl !== undefined && d.backdropUrl === undefined) {
       updates['backdropUrl'] = d.posterUrl;
@@ -693,6 +973,15 @@ app.patch('/api/media/:id', requireAuth, async (req: AuthRequest, res: Response)
     if (!updated) {
       res.status(404).json({ error: 'Media item not found.' });
       return;
+    }
+    if (d.isPublic !== undefined) {
+      await logAudit({
+        actorUserId: req.dbUser!.id,
+        action: 'media.visibility',
+        targetType: 'media_item',
+        targetId: updated.id,
+        details: { title: updated.title, isPublic: updated.isPublic },
+      });
     }
     res.json({ item: updated });
   } catch {
@@ -754,9 +1043,13 @@ app.post('/api/media/:id/episodes', requireAuth, async (req: AuthRequest, res: R
   }
   try {
     let resolvedStillUrl = d.stillUrl ?? null;
-    if (!resolvedStillUrl && d.streamUrl) {
-      const thumb = await resolveStreamThumbnail(d.streamUrl);
-      resolvedStillUrl = thumb.thumbnailUrl;
+    let resolvedRuntimeMinutes = d.runtimeMinutes ?? null;
+    let resolvedResolution = d.resolution ?? null;
+    if (d.streamUrl && (!resolvedStillUrl || !resolvedRuntimeMinutes || !resolvedResolution)) {
+      const meta = await resolveStreamMetadata(d.streamUrl);
+      if (!resolvedStillUrl) resolvedStillUrl = meta.thumbnailUrl;
+      if (!resolvedRuntimeMinutes && meta.durationMinutes) resolvedRuntimeMinutes = meta.durationMinutes;
+      if (!resolvedResolution && meta.resolution) resolvedResolution = meta.resolution;
     }
     const created = await createSeasonAndEpisode({
       userId: req.dbUser!.id,
@@ -767,8 +1060,8 @@ app.post('/api/media/:id/episodes', requireAuth, async (req: AuthRequest, res: R
       episodeNumber: d.episodeNumber,
       episodeTitle: d.episodeTitle,
       overview: d.overview,
-      runtimeMinutes: d.runtimeMinutes ?? null,
-      resolution: d.resolution ?? null,
+      runtimeMinutes: resolvedRuntimeMinutes,
+      resolution: resolvedResolution,
       stillUrl: resolvedStillUrl,
       storageKey: d.streamUrl ? `url:${d.streamUrl}` : null,
     });
@@ -955,6 +1248,268 @@ app.post(
   },
 );
 
+// Generate AI subtitles (.vtt) from video audio using Gemini
+app.post(
+  '/api/media/:id/subtitles/generate',
+  requireAuth,
+  aiSubtitleLimiter,
+  async (req: AuthRequest, res: Response) => {
+    const itemId = req.params['id'] ?? '';
+    if (!z.string().uuid().safeParse(itemId).success) {
+      res.status(400).json({ error: 'Invalid media ID.' });
+      return;
+    }
+
+    const schema = z.object({
+      language: z.string().trim().toLowerCase().regex(/^[a-z]{2,3}(?:-[a-z0-9]{2,4})?$/),
+      label: z.string().trim().max(60).optional(),
+      episodeId: z.string().uuid().nullable().optional(),
+      isDefault: z.boolean().optional(),
+    });
+    const parsedBody = schema.safeParse(req.body);
+    if (!parsedBody.success) {
+      res.status(400).json({ error: 'Choose a valid subtitle language (e.g., en, fr, es).' });
+      return;
+    }
+
+    if (!isGeminiConfigured()) {
+      res.status(503).json({
+        error: 'AI subtitle generation is not configured on this server (missing GEMINI_API_KEY).',
+      });
+      return;
+    }
+
+    try {
+      const owned = await getOwnedMediaItem(req.dbUser!.id, itemId, req.dbUser!.role === 'admin');
+      if (!owned) {
+        res.status(404).json({ error: 'Media item not found.' });
+        return;
+      }
+
+      let targetStorageKey = owned.storageKey;
+      const episodeId = parsedBody.data.episodeId ?? null;
+      if (episodeId) {
+        const ownedEp = await getOwnedEpisode(req.dbUser!.id, episodeId, req.dbUser!.role === 'admin');
+        if (!ownedEp || ownedEp.seriesId !== itemId) {
+          res.status(404).json({ error: 'Episode not found for this series.' });
+          return;
+        }
+        targetStorageKey = ownedEp.storageKey;
+      }
+
+      if (!targetStorageKey) {
+        res.status(400).json({
+          error: 'Attach a video file or direct stream URL before generating AI subtitles.',
+        });
+        return;
+      }
+
+      let sourcePathOrUrl = '';
+      if (targetStorageKey.startsWith('local:')) {
+        const filename = targetStorageKey.slice('local:'.length);
+        const safePath = resolveSafeUploadPath(UPLOAD_DIR, filename);
+        if (!safePath || !fs.existsSync(safePath)) {
+          res.status(404).json({ error: 'Uploaded video file could not be found on disk.' });
+          return;
+        }
+        sourcePathOrUrl = safePath;
+      } else if (targetStorageKey.startsWith('url:')) {
+        const rawUrl = targetStorageKey.slice('url:'.length).trim();
+        const link = parseCloudStreamLink(rawUrl);
+        if (link.provider === 'pcloud' && link.fileId) {
+          const direct = await resolvePcloudDirectUrl(link.fileId, link.pcloudRegion);
+          if (!direct) {
+            res.status(400).json({ error: 'Could not resolve direct audio stream from pCloud.' });
+            return;
+          }
+          sourcePathOrUrl = direct;
+        } else if (link.provider === 'kdrive' && link.kdriveDriveId && link.kdriveShareToken) {
+          const kdrive = await resolveKdriveDirectUrl(
+            link.kdriveDriveId,
+            link.kdriveShareToken,
+            link.fileId,
+          );
+          if ('error' in kdrive) {
+            res.status(400).json({ error: kdrive.error });
+            return;
+          }
+          sourcePathOrUrl = kdrive.url;
+        } else if (link.renderMode === 'embed') {
+          res.status(400).json({
+            error: `AI subtitle generation requires an uploaded video file or direct/kDrive/pCloud link. For ${link.providerLabel || 'embedded'} videos, use Live Translate while watching.`,
+          });
+          return;
+        } else {
+          const safeCheck = sanitizeBaseUrl(rawUrl, 'webdav');
+          if (!safeCheck.valid) {
+            res.status(400).json({ error: 'This external video URL cannot be accessed securely by the server.' });
+            return;
+          }
+          sourcePathOrUrl = rawUrl;
+        }
+      } else {
+        res.status(400).json({
+          error: 'AI subtitle generation is supported for uploaded videos and direct stream links.',
+        });
+        return;
+      }
+
+      const langCode = parsedBody.data.language;
+      const baseLang = langCode.split('-')[0] ?? langCode;
+      const label =
+        parsedBody.data.label?.trim() ||
+        SUBTITLE_LANG_LABELS[baseLang] ||
+        SUBTITLE_LANGUAGE_NAMES[baseLang] ||
+        langCode.toUpperCase();
+
+      const generated = await generateSubtitlesFromVideo({
+        sourcePathOrUrl,
+        targetLanguageCode: baseLang,
+      });
+
+      const filename = `${crypto.randomUUID()}.vtt`;
+      const target = path.resolve(SUBTITLE_DIR, filename);
+      if (!target.startsWith(SUBTITLE_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid subtitle destination.' });
+        return;
+      }
+      fs.writeFileSync(target, generated.vtt, 'utf8');
+      const trackRef = `/api/subtitles/${filename}`;
+
+      const { track, previousRef } = await upsertSubtitleTrackRecord({
+        mediaItemId: itemId,
+        episodeId,
+        language: langCode,
+        label,
+        format: 'ai-vtt',
+        trackRef,
+        isDefault: Boolean(parsedBody.data.isDefault),
+      });
+
+      if (previousRef && previousRef !== trackRef) {
+        removeLocalSubtitleFile(previousRef);
+      }
+
+      await logAudit({
+        actorUserId: req.dbUser!.id,
+        action: 'subtitle.ai_generate',
+        targetType: 'media_item',
+        targetId: itemId,
+        details: {
+          language: langCode,
+          label,
+          cueCount: generated.cueCount,
+          truncated: generated.truncated,
+          episodeId,
+        },
+      });
+
+      res.status(201).json({
+        track,
+        cueCount: generated.cueCount,
+        durationSeconds: generated.durationSeconds,
+        truncated: generated.truncated,
+      });
+    } catch (error) {
+      console.error('AI subtitle generation error:', error);
+      const status = (error as { statusCode?: number }).statusCode || 500;
+      const message =
+        error instanceof Error && error.message
+          ? error.message
+          : 'Failed to generate AI subtitles for this video.';
+      res.status(status).json({ error: message });
+    }
+  },
+);
+
+// Save live-translated caption segments as a WebVTT subtitle track
+app.post('/api/media/:id/subtitles/from-captions', requireAuth, async (req: AuthRequest, res: Response) => {
+  const itemId = req.params['id'] ?? '';
+  if (!z.string().uuid().safeParse(itemId).success) {
+    res.status(400).json({ error: 'Invalid media ID.' });
+    return;
+  }
+
+  const schema = z.object({
+    language: z.string().trim().toLowerCase().regex(/^[a-z]{2,3}(?:-[a-z0-9]{2,4})?$/),
+    label: z.string().trim().max(60).optional(),
+    episodeId: z.string().uuid().nullable().optional(),
+    isDefault: z.boolean().optional(),
+    captions: z
+      .array(
+        z.object({
+          startSec: z.number().min(0).max(86400),
+          endSec: z.number().min(0).max(86400),
+          text: z.string().trim().min(1).max(600),
+        }),
+      )
+      .min(1)
+      .max(2000),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid live captions payload.' });
+    return;
+  }
+
+  try {
+    const owned = await getOwnedMediaItem(req.dbUser!.id, itemId, req.dbUser!.role === 'admin');
+    if (!owned) {
+      res.status(404).json({ error: 'Media item not found.' });
+      return;
+    }
+
+    const episodeId = parsed.data.episodeId ?? null;
+    if (episodeId) {
+      const ownedEp = await getOwnedEpisode(req.dbUser!.id, episodeId, req.dbUser!.role === 'admin');
+      if (!ownedEp || ownedEp.seriesId !== itemId) {
+        res.status(404).json({ error: 'Episode not found for this series.' });
+        return;
+      }
+    }
+
+    const { vtt, cueCount } = buildVttFromLiveCaptions(parsed.data.captions);
+    if (cueCount === 0) {
+      res.status(400).json({ error: 'No valid caption lines to save.' });
+      return;
+    }
+
+    const filename = `${crypto.randomUUID()}.vtt`;
+    const target = path.resolve(SUBTITLE_DIR, filename);
+    if (!target.startsWith(SUBTITLE_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid subtitle destination.' });
+      return;
+    }
+    fs.writeFileSync(target, vtt, 'utf8');
+    const trackRef = `/api/subtitles/${filename}`;
+
+    const baseLang = parsed.data.language.split('-')[0] ?? parsed.data.language;
+    const label =
+      parsed.data.label?.trim() ||
+      SUBTITLE_LANG_LABELS[baseLang] ||
+      SUBTITLE_LANGUAGE_NAMES[baseLang] ||
+      parsed.data.language.toUpperCase();
+
+    const { track, previousRef } = await upsertSubtitleTrackRecord({
+      mediaItemId: itemId,
+      episodeId,
+      language: parsed.data.language,
+      label,
+      format: 'live-vtt',
+      trackRef,
+      isDefault: Boolean(parsed.data.isDefault),
+    });
+
+    if (previousRef && previousRef !== trackRef) {
+      removeLocalSubtitleFile(previousRef);
+    }
+
+    res.status(201).json({ track, cueCount });
+  } catch {
+    res.status(500).json({ error: 'Failed to save live translated subtitles.' });
+  }
+});
+
 // Delete a subtitle track
 app.delete('/api/media/:id/subtitles/:trackId', requireAuth, async (req: AuthRequest, res: Response) => {
   const itemId = req.params['id'] ?? '';
@@ -1009,8 +1564,8 @@ app.post(
         body['mediaType'] === 'series' || body['mediaType'] === 'personal' ? body['mediaType'] : 'movie';
       const overview = (body['overview'] || '').slice(0, 2000);
       const releaseYear = body['releaseYear'] ? Number.parseInt(body['releaseYear'], 10) : null;
-      const runtimeMinutes = body['runtimeMinutes'] ? Number.parseInt(body['runtimeMinutes'], 10) : null;
-      const resolution = body['resolution']?.slice(0, 24) || null;
+      const clientRuntimeMinutes = body['runtimeMinutes'] ? Number.parseInt(body['runtimeMinutes'], 10) : null;
+      const clientResolution = body['resolution']?.slice(0, 24) || null;
       const genres = body['genres']
         ? body['genres']
             .split(',')
@@ -1021,8 +1576,32 @@ app.post(
       const attachToItemId = body['attachToItemId'];
       const attachToEpisodeId = body['attachToEpisodeId'];
       const parentSeriesId = body['parentSeriesId'];
+
+      const isStandaloneCreate =
+        !(parentSeriesId && z.string().uuid().safeParse(parentSeriesId).success) &&
+        !(attachToEpisodeId && z.string().uuid().safeParse(attachToEpisodeId).success) &&
+        !(attachToItemId && z.string().uuid().safeParse(attachToItemId).success);
+
+      if (isStandaloneCreate && genres.length === 0) {
+        if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+        res.status(400).json({ error: 'Please select or enter at least one genre.' });
+        return;
+      }
+
+      // Always probe uploaded video on the server so duration, resolution, and codecs are automatic
+      const probed = await probeVideoMetadata(req.file.path);
+      const runtimeMinutes =
+        probed.durationMinutes ??
+        (Number.isFinite(clientRuntimeMinutes) && clientRuntimeMinutes ? clientRuntimeMinutes : null);
+      const resolution = probed.resolution ?? clientResolution;
+      const videoCodec = probed.videoCodec;
+      const audioCodec = probed.audioCodec;
+
       const customPosterUrl = body['posterUrl'] && isSafeMediaUrl(body['posterUrl']) ? body['posterUrl'] : null;
-      const savedPoster = customPosterUrl ?? saveDataUrlPoster(body['thumbnailDataUrl']);
+      let savedPoster = customPosterUrl ?? saveDataUrlPoster(body['thumbnailDataUrl']);
+      if (!savedPoster) {
+        savedPoster = await extractPosterFrame(req.file.path, probed.durationSeconds);
+      }
 
       if (parentSeriesId && z.string().uuid().safeParse(parentSeriesId).success) {
         const seasonNumber = Math.max(1, Number.parseInt(body['seasonNumber'] || '1', 10) || 1);
@@ -1035,7 +1614,7 @@ app.post(
           episodeNumber,
           episodeTitle: title,
           overview,
-          runtimeMinutes: Number.isFinite(runtimeMinutes) && runtimeMinutes ? runtimeMinutes : null,
+          runtimeMinutes,
           resolution,
           stillUrl: savedPoster,
           storageKey: `local:${req.file.filename}`,
@@ -1080,7 +1659,8 @@ app.post(
             containerFormat: ext,
             fileSizeBytes: req.file.size,
             resolution: resolution ?? ownedEp.resolution,
-            runtimeMinutes: Number.isFinite(runtimeMinutes) && runtimeMinutes ? runtimeMinutes : ownedEp.runtimeMinutes,
+            videoCodec: videoCodec ?? ownedEp.videoCodec,
+            runtimeMinutes: runtimeMinutes ?? ownedEp.runtimeMinutes,
             stillUrl: customPosterUrl ?? ownedEp.stillUrl ?? savedPoster,
           })
           .where(eq(episodes.id, ownedEp.id));
@@ -1112,8 +1692,9 @@ app.post(
             containerFormat: ext,
             fileSizeBytes: req.file.size,
             resolution: resolution ?? ownedItem.resolution,
-            runtimeMinutes:
-              Number.isFinite(runtimeMinutes) && runtimeMinutes ? runtimeMinutes : ownedItem.runtimeMinutes,
+            videoCodec: videoCodec ?? ownedItem.videoCodec,
+            audioCodec: audioCodec ?? ownedItem.audioCodec,
+            runtimeMinutes: runtimeMinutes ?? ownedItem.runtimeMinutes,
             posterUrl: customPosterUrl ?? ownedItem.posterUrl ?? savedPoster,
             backdropUrl: customPosterUrl ?? ownedItem.backdropUrl ?? savedPoster,
             updatedAt: new Date(),
@@ -1142,28 +1723,48 @@ app.post(
         return;
       }
 
-      if (genres.length === 0) {
-        if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
-        res.status(400).json({ error: 'Please select or enter at least one genre.' });
-        return;
-      }
-
       const item = await createMediaItemRecord({
         userId: req.dbUser!.id,
         mediaType,
         title,
         overview,
         releaseYear: Number.isFinite(releaseYear) ? releaseYear : null,
-        runtimeMinutes: Number.isFinite(runtimeMinutes) ? runtimeMinutes : null,
+        runtimeMinutes,
         genres,
         posterUrl: savedPoster,
         backdropUrl: savedPoster,
         resolution,
+        videoCodec,
+        audioCodec,
         containerFormat: ext,
         fileSizeBytes: req.file.size,
         storageKey: `local:${req.file.filename}`,
+        isPublic: body['isPublic'] === 'true',
         metadataSource: 'upload',
       });
+
+      const initialSeason = body['seasonNumber'] ? Math.max(1, Number.parseInt(body['seasonNumber'], 10) || 1) : null;
+      const initialEp = body['episodeNumber'] ? Math.max(1, Number.parseInt(body['episodeNumber'], 10) || 1) : null;
+      if (mediaType === 'series' || (mediaType === 'personal' && (initialSeason || initialEp))) {
+        const sNum = initialSeason ?? 1;
+        const eNum = initialEp ?? 1;
+        const epTitle = (body['episodeTitle'] || '').trim() || `${title} · Episode ${eNum}`;
+        await createSeasonAndEpisode({
+          userId: req.dbUser!.id,
+          isAdmin: req.dbUser!.role === 'admin',
+          seriesId: item.id,
+          seasonNumber: sNum,
+          episodeNumber: eNum,
+          episodeTitle: epTitle,
+          overview,
+          runtimeMinutes,
+          resolution,
+          stillUrl: savedPoster,
+          storageKey: `local:${req.file.filename}`,
+          containerFormat: ext,
+          fileSizeBytes: req.file.size,
+        });
+      }
 
       const job = await createUploadJobRecord({
         userId: req.dbUser!.id,
@@ -1200,8 +1801,8 @@ app.post('/api/media/:id/favorite', requireAuth, async (req: AuthRequest, res: R
     return;
   }
   try {
-    const owned = await getOwnedMediaItem(req.dbUser!.id, itemId, req.dbUser!.role === 'admin');
-    if (!owned) {
+    const accessible = await getAccessibleMediaItem(req.dbUser!.id, itemId, req.dbUser!.role === 'admin');
+    if (!accessible) {
       res.status(404).json({ error: 'Media item not found.' });
       return;
     }
@@ -1219,6 +1820,20 @@ app.post('/api/progress', requireAuth, async (req: AuthRequest, res: Response) =
     return;
   }
   try {
+    const isAdmin = req.dbUser!.role === 'admin';
+    if (parsed.data.episodeId) {
+      const ep = await getAccessibleEpisode(req.dbUser!.id, parsed.data.episodeId, isAdmin);
+      if (!ep) {
+        res.status(404).json({ error: 'Episode not found.' });
+        return;
+      }
+    } else if (parsed.data.mediaItemId) {
+      const item = await getAccessibleMediaItem(req.dbUser!.id, parsed.data.mediaItemId, isAdmin);
+      if (!item) {
+        res.status(404).json({ error: 'Media item not found.' });
+        return;
+      }
+    }
     const progress = await upsertWatchProgress({
       userId: req.dbUser!.id,
       mediaItemId: parsed.data.mediaItemId ?? null,
@@ -1273,6 +1888,11 @@ app.post('/api/collections/:id/items', requireAuth, async (req: AuthRequest, res
     return;
   }
   try {
+    const accessible = await getAccessibleMediaItem(req.dbUser!.id, mediaItemId, req.dbUser!.role === 'admin');
+    if (!accessible) {
+      res.status(404).json({ error: 'Media item not found.' });
+      return;
+    }
     const result = await toggleCollectionItem(req.dbUser!.id, collectionId, mediaItemId);
     if (!result) {
       res.status(404).json({ error: 'Collection not found.' });
@@ -1300,7 +1920,7 @@ app.post('/api/media/:id/stream-token', requireAuth, async (req: AuthRequest, re
     let resourceId = itemId;
 
     if (episodeId && z.string().uuid().safeParse(episodeId).success) {
-      const ep = await getOwnedEpisode(req.dbUser!.id, episodeId, isAdmin);
+      const ep = await getAccessibleEpisode(req.dbUser!.id, episodeId, isAdmin);
       if (!ep) {
         res.status(404).json({ error: 'Episode not found.' });
         return;
@@ -1309,7 +1929,7 @@ app.post('/api/media/:id/stream-token', requireAuth, async (req: AuthRequest, re
       resourceType = 'episode';
       resourceId = ep.id;
     } else {
-      const item = await getOwnedMediaItem(req.dbUser!.id, itemId, isAdmin);
+      const item = await getAccessibleMediaItem(req.dbUser!.id, itemId, isAdmin);
       if (!item) {
         res.status(404).json({ error: 'Media item not found.' });
         return;
@@ -1757,7 +2377,223 @@ async function start() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = http.createServer(app);
+  const liveWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      if (reqUrl.pathname === '/api/live-translate') {
+        liveWss.handleUpgrade(req, socket, head, (ws) => {
+          liveWss.emit('connection', ws, req);
+        });
+      }
+      // Leave all other upgrade paths (e.g., Vite dev socket) untouched.
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  liveWss.on('connection', (clientWs: WebSocket) => {
+    let sessionPromise: Promise<Awaited<ReturnType<typeof liveAi.live.connect>>> | null = null;
+    let activeSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    let authenticated = false;
+    let closed = false;
+
+    const sendJson = (payload: Record<string, unknown>) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify(payload));
+      }
+    };
+
+    const teardown = () => {
+      if (closed) return;
+      closed = true;
+      if (activeSession) {
+        try {
+          activeSession.close();
+        } catch {
+          // Ignore close errors
+        }
+        activeSession = null;
+      } else if (sessionPromise) {
+        sessionPromise
+          .then((s) => {
+            try {
+              s.close();
+            } catch {
+              // Ignore close errors
+            }
+          })
+          .catch(() => {});
+      }
+      sessionPromise = null;
+    };
+
+    clientWs.on('close', teardown);
+    clientWs.on('error', teardown);
+
+    clientWs.on('message', async (rawData) => {
+      if (closed) return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(rawData.toString()) as Record<string, unknown>;
+      } catch {
+        sendJson({ type: 'error', error: 'Invalid WebSocket message format.' });
+        return;
+      }
+
+      if (!authenticated) {
+        if (msg['type'] !== 'start') {
+          sendJson({ type: 'error', error: 'Send a start message with authentication first.' });
+          clientWs.close(4001, 'Unauthorized');
+          return;
+        }
+
+        const token = typeof msg['token'] === 'string' ? msg['token'].trim() : '';
+        if (!token) {
+          sendJson({ type: 'error', error: 'Please sign in to use Live Translation.' });
+          clientWs.close(4001, 'Missing token');
+          return;
+        }
+
+        try {
+          const decoded = await adminAuth.verifyIdToken(token);
+          await getOrCreateUser({
+            uid: decoded.uid,
+            email: decoded.email ?? `${decoded.uid}@cinevault.local`,
+            displayName: decoded.name || (decoded.email ? decoded.email.split('@')[0] : 'CineVault User'),
+            avatarUrl: decoded.picture ?? null,
+          });
+        } catch {
+          sendJson({ type: 'error', error: 'Invalid or expired session. Please sign in again.' });
+          clientWs.close(4001, 'Invalid token');
+          return;
+        }
+
+        if (!isGeminiConfigured()) {
+          sendJson({
+            type: 'error',
+            error: 'Live Translation is not configured on this server (missing GEMINI_API_KEY).',
+          });
+          clientWs.close(1011, 'Gemini not configured');
+          return;
+        }
+
+        const targetLanguageCode = String(msg['targetLanguageCode'] ?? 'en').trim().toLowerCase();
+        if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,4})?$/.test(targetLanguageCode)) {
+          sendJson({ type: 'error', error: 'Unsupported target language code.' });
+          clientWs.close(1007, 'Invalid language');
+          return;
+        }
+
+        const requestedVoice = typeof msg['voiceName'] === 'string' ? msg['voiceName'].trim() : '';
+        const presetVoice = PRESET_VOICE_ALLOWLIST.has(requestedVoice) ? requestedVoice : '';
+
+        authenticated = true;
+
+        try {
+          sessionPromise = liveAi.live.connect({
+            model: 'gemini-4-live-translate',
+            config: {
+              responseModalities: [Modality.AUDIO],
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+              translationConfig: {
+                targetLanguageCode,
+                echoTargetLanguage: false,
+              },
+              ...(presetVoice
+                ? {
+                    speechConfig: {
+                      voiceConfig: { prebuiltVoiceConfig: { voiceName: presetVoice } },
+                    },
+                  }
+                : {}),
+            },
+            callbacks: {
+              onmessage: (message: LiveServerMessage) => {
+                if (closed) return;
+                const content = message.serverContent;
+                if (content?.inputTranscription?.text) {
+                  sendJson({
+                    type: 'inputTranscript',
+                    text: content.inputTranscription.text,
+                  });
+                }
+                if (content?.outputTranscription?.text) {
+                  sendJson({
+                    type: 'outputTranscript',
+                    text: content.outputTranscription.text,
+                  });
+                }
+                if (content?.interrupted) {
+                  sendJson({ type: 'interrupted' });
+                }
+                for (const part of content?.modelTurn?.parts ?? []) {
+                  if (part.inlineData?.data) {
+                    sendJson({ type: 'audio', data: part.inlineData.data });
+                  }
+                }
+              },
+              onerror: (err: unknown) => {
+                console.error('Live translate session error:', err);
+                sendJson({
+                  type: 'error',
+                  error: 'Live translation stream encountered an error.',
+                });
+              },
+              onclose: () => {
+                if (!closed) {
+                  sendJson({ type: 'closed' });
+                  clientWs.close();
+                }
+              },
+            },
+          });
+
+          activeSession = await sessionPromise;
+          if (closed) {
+            activeSession.close();
+            return;
+          }
+          sendJson({ type: 'ready', targetLanguageCode, voiceName: presetVoice || 'mirror' });
+        } catch (err) {
+          console.error('Failed to open gemini-4-live-translate session:', err);
+          sendJson({
+            type: 'error',
+            error:
+              err instanceof Error && err.message
+                ? err.message
+                : 'Could not start Live Translation session.',
+          });
+          clientWs.close(1011, 'Live connect failed');
+        }
+        return;
+      }
+
+      if (msg['type'] === 'stop') {
+        teardown();
+        clientWs.close();
+        return;
+      }
+
+      if (typeof msg['audio'] === 'string' && msg['audio'].length > 0 && sessionPromise) {
+        try {
+          const session = activeSession ?? (await sessionPromise);
+          if (!closed) {
+            session.sendRealtimeInput({
+              audio: { data: msg['audio'], mimeType: 'audio/pcm;rate=16000' },
+            });
+          }
+        } catch {
+          // Ignore transient send after close
+        }
+      }
+    });
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
     console.log(`CINEVAULT server listening on http://0.0.0.0:${PORT}`);
   });
 }

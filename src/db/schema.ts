@@ -98,6 +98,7 @@ export const mediaItems = pgTable(
     fileSizeBytes: bigint('file_size_bytes', { mode: 'number' }),
     storageKey: text('storage_key'),
     isFeatured: boolean('is_featured').notNull().default(false),
+    isPublic: boolean('is_public').notNull().default(false),
     metadataSource: text('metadata_source').$type<MetadataSource>().notNull().default('manual'),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
@@ -105,6 +106,7 @@ export const mediaItems = pgTable(
   (table) => [
     index('media_items_user_type_idx').on(table.userId, table.mediaType),
     index('media_items_user_created_idx').on(table.userId, table.createdAt),
+    index('media_items_public_created_idx').on(table.isPublic, table.createdAt),
   ],
 );
 

@@ -20,6 +20,7 @@ interface ServerHubViewProps {
   onOpenAuth: () => void;
   onRefresh: () => Promise<void>;
   onToast: (message: string, tone?: 'ok' | 'error') => void;
+  embedded?: boolean;
 }
 
 const SERVER_OPTIONS: Array<{
@@ -72,6 +73,7 @@ export function ServerHubView({
   onOpenAuth,
   onRefresh,
   onToast,
+  embedded = false,
 }: ServerHubViewProps) {
   const [showAdd, setShowAdd] = useState(false);
   const [serverType, setServerType] = useState<ServerType>('jellyfin');
@@ -222,13 +224,17 @@ export function ServerHubView({
   };
 
   return (
-    <div className="max-w-[1440px] mx-auto px-5 md:px-10 pt-24 pb-28 space-y-8">
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/8 pb-6">
+    <div className={embedded ? 'space-y-6' : 'max-w-[1440px] mx-auto px-5 md:px-10 pt-24 pb-28 space-y-8'}>
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/8 pb-5">
         <div>
-          <h1 className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
-            My Server
-          </h1>
-          <p className="mt-2 text-sm text-[#A1A1AA] max-w-2xl">
+          {embedded ? (
+            <h2 className="font-display text-lg font-bold text-white">My Servers</h2>
+          ) : (
+            <h1 className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
+              My Server
+            </h1>
+          )}
+          <p className="mt-1.5 text-xs sm:text-sm text-[#A1A1AA] max-w-2xl">
             Connect your own Plex, Jellyfin, Emby, WebDAV NAS, or S3-compatible object storage. Credentials are encrypted on the server and never sent back to your browser.
           </p>
         </div>

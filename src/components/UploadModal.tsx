@@ -3,9 +3,11 @@ import {
   AlertCircle,
   CheckCircle2,
   Film,
+  Globe,
   Image as ImageIcon,
   Link as LinkIcon,
   Loader2,
+  Lock,
   Upload,
   X,
 } from 'lucide-react';
@@ -100,9 +102,12 @@ export function UploadModal({
   const [parentSeriesId, setParentSeriesId] = useState('');
   const [seasonNumber, setSeasonNumber] = useState('1');
   const [episodeNumber, setEpisodeNumber] = useState('1');
+  const [episodeTitle, setEpisodeTitle] = useState('');
+  const [isPublic, setIsPublic] = useState(false);
 
   const [progress, setProgress] = useState(0);
   const [uploading, setUploading] = useState(false);
+  const [probingFile, setProbingFile] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const matchingParents = useMemo(
@@ -145,12 +150,16 @@ export function UploadModal({
     setOverview('');
     setSelectedGenres([]);
     setCustomGenres('');
+    setRuntimeMinutes('');
     setResolution('');
     setContainerFormat('');
     setStreamUrl('');
+    setProbingFile(false);
     setHierarchyMode('parent');
     setSeasonNumber('1');
     setEpisodeNumber('1');
+    setEpisodeTitle('');
+    setIsPublic(false);
     setProgress(0);
     if (attachItem) {
       setMediaType(attachItem.mediaType);
@@ -192,12 +201,20 @@ export function UploadModal({
         const data = (await res.json()) as {
           thumbnailUrl?: string | null;
           suggestedTitle?: string | null;
+          durationMinutes?: number | null;
+          resolution?: string | null;
         };
         if (data.thumbnailUrl) {
           setLinkPreviewUrl(data.thumbnailUrl);
         }
         if (data.suggestedTitle && !attachItem) {
           setTitle((cur) => (cur.trim() ? cur : data.suggestedTitle ?? ''));
+        }
+        if (data.durationMinutes) {
+          setRuntimeMinutes(String(data.durationMinutes));
+        }
+        if (data.resolution) {
+          setResolution((cur) => (cur.trim() ? cur : data.resolution ?? ''));
         }
       } catch {
         // Keep optimistic thumbnail if preview lookup fails
@@ -253,6 +270,10 @@ export function UploadModal({
   const inspectVideoFile = (selected: File) => {
     setError(null);
     setFile(selected);
+    setRuntimeMinutes('');
+    setResolution('');
+    setThumbnailDataUrl(null);
+    setProbingFile(true);
     const ext = selected.name.split('.').pop()?.toLowerCase() ?? 'mp4';
     setContainerFormat(ext);
     if (!title && !attachItem) {
@@ -271,6 +292,7 @@ export function UploadModal({
       if (video.videoWidth && video.videoHeight) {
         setResolution(detectResolution(video.videoWidth, video.videoHeight));
       }
+      setProbingFile(false);
       video.currentTime = Math.min(2, (video.duration || 4) * 0.15);
     };
     video.onseeked = () => {
@@ -290,6 +312,7 @@ export function UploadModal({
       }
     };
     video.onerror = () => {
+      setProbingFile(false);
       URL.revokeObjectURL(objectUrl);
     };
   };
@@ -326,6 +349,9 @@ export function UploadModal({
       if (runtimeMinutes) formData.append('runtimeMinutes', runtimeMinutes);
       if (resolvedGenres.length > 0) formData.append('genres', resolvedGenres.join(','));
       if (resolution) formData.append('resolution', resolution);
+      if (!attachItem && !attachEpisode && !isAddingChildEpisode) {
+        formData.append('isPublic', String(isPublic));
+      }
       if (customPosterUrl) {
         formData.append('posterUrl', customPosterUrl);
       } else if (thumbnailDataUrl) {
@@ -339,6 +365,10 @@ export function UploadModal({
         formData.append('parentSeriesId', parentSeriesId);
         formData.append('seasonNumber', seasonNumber || '1');
         formData.append('episodeNumber', episodeNumber || '1');
+      } else if (mediaType === 'series' || mediaType === 'personal') {
+        formData.append('seasonNumber', seasonNumber || '1');
+        formData.append('episodeNumber', episodeNumber || '1');
+        if (episodeTitle.trim()) formData.append('episodeTitle', episodeTitle.trim());
       }
 
       await new Promise<void>((resolve, reject) => {
@@ -443,6 +473,19 @@ export function UploadModal({
             resolution: resolution || null,
             posterUrl: chosenPoster,
             backdropUrl: chosenPoster,
+            isPublic,
+            seasonNumber:
+              mediaType === 'series' || mediaType === 'personal'
+                ? Math.max(1, Number.parseInt(seasonNumber, 10) || 1)
+                : undefined,
+            episodeNumber:
+              mediaType === 'series' || mediaType === 'personal'
+                ? Math.max(1, Number.parseInt(episodeNumber, 10) || 1)
+                : undefined,
+            episodeTitle:
+              (mediaType === 'series' || mediaType === 'personal') && episodeTitle.trim()
+                ? episodeTitle.trim()
+                : undefined,
             containerFormat:
               detected.provider === 'hls'
                 ? 'hls'
@@ -577,49 +620,83 @@ export function UploadModal({
           </div>
         </div>
 
-        {hierarchyMode === 'episode' && (
-          matchingParents.length === 0 ? (
-            <p className="text-[11px] text-[#FDA4AF]">
-              No parent {kindLabel} exists yet. Create a New Parent {kindLabel} first, then add episodes underneath it.
-            </p>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
-              <div className="sm:col-span-2">
-                <label className="block text-[11px] text-[#A1A1AA] mb-1">Parent {kindLabel}</label>
-                <select
-                  value={parentSeriesId}
-                  onChange={(e) => setParentSeriesId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white focus:outline-none focus:border-[#E11D48]"
-                >
-                  {matchingParents.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.title}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#A1A1AA] mb-1">Season #</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={seasonNumber}
-                  onChange={(e) => setSeasonNumber(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono tabular-nums focus:outline-none focus:border-[#E11D48]"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#A1A1AA] mb-1">Episode #</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={episodeNumber}
-                  onChange={(e) => setEpisodeNumber(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono tabular-nums focus:outline-none focus:border-[#E11D48]"
-                />
-              </div>
+        {hierarchyMode === 'parent' ? (
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+            <div>
+              <label className="block text-[11px] text-[#A1A1AA] mb-1">First Season #</label>
+              <input
+                type="number"
+                min={1}
+                value={seasonNumber}
+                onChange={(e) => setSeasonNumber(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono tabular-nums focus:outline-none focus:border-[#E11D48]"
+              />
             </div>
-          )
+            <div>
+              <label className="block text-[11px] text-[#A1A1AA] mb-1">First Episode #</label>
+              <input
+                type="number"
+                min={1}
+                value={episodeNumber}
+                onChange={(e) => setEpisodeNumber(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono tabular-nums focus:outline-none focus:border-[#E11D48]"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] text-[#A1A1AA] mb-1">First Episode Title (optional)</label>
+              <input
+                value={episodeTitle}
+                onChange={(e) => setEpisodeTitle(e.target.value)}
+                placeholder="e.g. Pilot"
+                className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white focus:outline-none focus:border-[#E11D48]"
+              />
+            </div>
+          </div>
+        ) : matchingParents.length === 0 ? (
+          <p className="text-[11px] text-[#FDA4AF]">
+            No parent {kindLabel} exists yet. Create a New Parent {kindLabel} first, then add episodes underneath it.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] text-[#A1A1AA] mb-1">Parent {kindLabel}</label>
+              <select
+                value={parentSeriesId}
+                onChange={(e) => setParentSeriesId(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white focus:outline-none focus:border-[#E11D48]"
+              >
+                {matchingParents.map((p) => {
+                  const sCount = p.seasons?.length ?? 0;
+                  const eCount = (p.seasons ?? []).reduce((sum, s) => sum + s.episodes.length, 0);
+                  return (
+                    <option key={p.id} value={p.id}>
+                      {p.title} ({sCount}S · {eCount}E)
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] text-[#A1A1AA] mb-1">Season #</label>
+              <input
+                type="number"
+                min={1}
+                value={seasonNumber}
+                onChange={(e) => setSeasonNumber(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono tabular-nums focus:outline-none focus:border-[#E11D48]"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-[#A1A1AA] mb-1">Episode #</label>
+              <input
+                type="number"
+                min={1}
+                value={episodeNumber}
+                onChange={(e) => setEpisodeNumber(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono tabular-nums focus:outline-none focus:border-[#E11D48]"
+              />
+            </div>
+          </div>
         )}
       </div>
     );
@@ -667,6 +744,50 @@ export function UploadModal({
           placeholder="Add custom genres (comma separated)"
           className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-xs text-white focus:outline-none focus:border-[#E11D48]"
         />
+      </div>
+    );
+  };
+
+  const renderVisibilityField = () => {
+    if (!requiresGenres) return null;
+    return (
+      <div className="sm:col-span-2 p-3.5 rounded-xl bg-[#18181C]/70 border border-white/8 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-medium text-[#D4D4D8]">Visibility</span>
+          <span className="text-[11px] text-[#71717A]">You can change this anytime later</span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => setIsPublic(false)}
+            className={`flex items-start gap-2.5 p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+              !isPublic
+                ? 'bg-white/10 border-[#E11D48] text-white'
+                : 'bg-[#101014] border-white/10 text-[#A1A1AA] hover:text-white'
+            }`}
+          >
+            <Lock className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <div className="text-xs font-semibold">Private</div>
+              <div className="text-[11px] text-[#71717A]">Only you can see and stream</div>
+            </div>
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsPublic(true)}
+            className={`flex items-start gap-2.5 p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+              isPublic
+                ? 'bg-white/10 border-[#E11D48] text-white'
+                : 'bg-[#101014] border-white/10 text-[#A1A1AA] hover:text-white'
+            }`}
+          >
+            <Globe className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <div className="text-xs font-semibold">Public</div>
+              <div className="text-[11px] text-[#71717A]">All signed-in users can watch</div>
+            </div>
+          </button>
+        </div>
       </div>
     );
   };
@@ -771,7 +892,11 @@ export function UploadModal({
                     <p className="font-mono text-xs text-[#A1A1AA] mt-0.5 tabular-nums">
                       {containerFormat.toUpperCase()} · {formatBytes(file.size)}
                       {resolution ? ` · ${resolution}` : ''}
-                      {runtimeMinutes ? ` · ${runtimeMinutes}m` : ''}
+                      {runtimeMinutes
+                        ? ` · ${runtimeMinutes}m`
+                        : probingFile
+                          ? ' · Detecting duration...'
+                          : ' · Duration auto-detected on upload'}
                     </p>
                   </div>
                 </div>
@@ -834,6 +959,7 @@ export function UploadModal({
                     />
                   </div>
                   {renderGenreField()}
+                  {renderVisibilityField()}
                   <div className="sm:col-span-2">
                     <label className="block text-xs text-[#A1A1AA] mb-1">Description</label>
                     <textarea
@@ -916,6 +1042,7 @@ export function UploadModal({
                           : detected.renderMode === 'hls'
                             ? 'Adaptive HLS player'
                             : 'Direct CINEVAULT player'}
+                        {runtimeMinutes ? ` · ${runtimeMinutes}m` : fetchingPreview ? ' · Detecting duration...' : ''}
                       </span>
                       <p className="text-[11px] text-emerald-200/80 mt-0.5">{detected.hint}</p>
                     </div>
@@ -981,6 +1108,7 @@ export function UploadModal({
                     />
                   </div>
                   {renderGenreField()}
+                  {renderVisibilityField()}
                   <div className="sm:col-span-2">
                     <label className="block text-xs text-[#A1A1AA] mb-1">Description</label>
                     <textarea

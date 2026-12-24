@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Film, Heart, Play } from 'lucide-react';
+import { Film, Globe, Heart, Lock, Play } from 'lucide-react';
 import type { MediaItemDTO } from '../types/media.ts';
 import { formatRuntime } from '../data/showcaseCatalog.ts';
 
@@ -16,10 +16,19 @@ export function MediaCard({ item, onSelect, onPlay, onToggleFavorite, wide = fal
   const imageSrc = wide ? item.backdropUrl || item.posterUrl : item.posterUrl || item.backdropUrl;
   const percent = item.progress?.percentComplete ?? 0;
 
+  const seasonCount = item.seasons?.length ?? 0;
+  const episodeCount = (item.seasons ?? []).reduce((sum, s) => sum + s.episodes.length, 0);
+  const seriesLabel =
+    seasonCount > 0 || episodeCount > 0
+      ? `${seasonCount} Season${seasonCount === 1 ? '' : 's'} · ${episodeCount} Ep${episodeCount === 1 ? '' : 's'}`
+      : 'Series';
+
   const metaParts = [
     item.releaseYear ? String(item.releaseYear) : null,
     item.genres[0] ?? null,
-    item.mediaType === 'series' ? 'Series' : formatRuntime(item.runtimeMinutes) || null,
+    item.mediaType === 'series' || (item.mediaType === 'personal' && (seasonCount > 0 || episodeCount > 0))
+      ? seriesLabel
+      : formatRuntime(item.runtimeMinutes) || null,
   ].filter(Boolean);
 
   return (
@@ -107,13 +116,29 @@ export function MediaCard({ item, onSelect, onPlay, onToggleFavorite, wide = fal
       </div>
 
       <div className="mt-2.5 px-0.5">
-        <button
-          type="button"
-          onClick={() => onSelect(item)}
-          className="text-left w-full font-display text-sm font-semibold text-[#F4F4F5] group-hover:text-white transition-colors truncate cursor-pointer"
-        >
-          {item.title}
-        </button>
+        <div className="flex items-center justify-between gap-1.5">
+          <button
+            type="button"
+            onClick={() => onSelect(item)}
+            className="text-left flex-1 min-w-0 font-display text-sm font-semibold text-[#F4F4F5] group-hover:text-white transition-colors truncate cursor-pointer"
+          >
+            {item.title}
+          </button>
+          {!item.id.startsWith('showcase-') && (
+            <span
+              title={
+                item.isPublic
+                  ? item.ownerName && item.ownerName !== 'You'
+                    ? `Public · Shared by ${item.ownerName}`
+                    : 'Public — visible to all users'
+                  : 'Private — only visible to you'
+              }
+              className={`shrink-0 ${item.isPublic ? 'text-emerald-400/90' : 'text-[#71717A]'}`}
+            >
+              {item.isPublic ? <Globe className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+            </span>
+          )}
+        </div>
         {metaParts.length > 0 && (
           <div className="mt-0.5 flex items-center gap-1.5 text-xs text-[#A1A1AA] truncate">
             {metaParts.map((part, idx) => (

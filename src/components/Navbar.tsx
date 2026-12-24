@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Film, FolderOpen, Home, Server, Shield, Tv, User } from 'lucide-react';
+import { Film, FolderOpen, Home, Shield, Tv, User } from 'lucide-react';
 import type { AppView, UserProfile } from '../types/media.ts';
 
 interface NavbarProps {
@@ -14,7 +14,6 @@ const NAV_ITEMS: Array<{ id: AppView; label: string; icon: React.ComponentType<{
   { id: 'movies', label: 'Movies', icon: Film },
   { id: 'series', label: 'TV Shows', icon: Tv },
   { id: 'library', label: 'My Library', icon: FolderOpen },
-  { id: 'servers', label: 'My Server', icon: Server },
 ];
 
 export function Navbar({ activeView, onNavigate, user, onOpenAuth }: NavbarProps) {
@@ -137,7 +136,7 @@ export function Navbar({ activeView, onNavigate, user, onOpenAuth }: NavbarProps
               >
                 <Icon className="w-4 h-4" />
                 <span className="text-[10px] font-medium whitespace-nowrap">
-                  {item.label === 'My Library' ? 'Library' : item.label === 'My Server' ? 'Server' : item.label}
+                  {item.label === 'My Library' ? 'Library' : item.label}
                 </span>
               </button>
             );

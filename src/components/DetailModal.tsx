@@ -3,10 +3,15 @@ import {
   Check,
   Edit3,
   FolderPlus,
+  Globe,
   Heart,
   Image as ImageIcon,
+  Languages,
+  Loader2,
+  Lock,
   Play,
   Plus,
+  Sparkles,
   Subtitles,
   Trash2,
   Upload,
@@ -33,7 +38,9 @@ interface DetailModalProps {
     resolution: string | null;
     streamUrl?: string | null;
     mediaType: 'movie' | 'series' | 'personal';
+    isPublic?: boolean;
   }) => Promise<void>;
+  onToggleVisibility: (itemId: string, isPublic: boolean) => Promise<void>;
   onDelete: (item: MediaItemDTO) => Promise<void>;
   onToggleCollection: (collectionId: string, itemId: string) => Promise<void>;
   onAddEpisode: (seriesId: string, payload: {
@@ -55,6 +62,12 @@ interface DetailModalProps {
     isDefault?: boolean;
   }) => Promise<boolean>;
   onDeleteSubtitle: (itemId: string, trackId: string) => Promise<void>;
+  onGenerateAiSubtitle: (itemId: string, payload: {
+    language: string;
+    label: string;
+    isDefault?: boolean;
+  }) => Promise<boolean>;
+  onOpenLiveTranslate: (item: MediaItemDTO) => void;
 }
 
 const SUBTITLE_LANGUAGES = [
@@ -72,6 +85,7 @@ export function DetailModal({
   onToggleFavorite,
   onAttachMedia,
   onEditMetadata,
+  onToggleVisibility,
   onDelete,
   onToggleCollection,
   onAddEpisode,
@@ -79,6 +93,8 @@ export function DetailModal({
   onUploadPoster,
   onAddSubtitle,
   onDeleteSubtitle,
+  onGenerateAiSubtitle,
+  onOpenLiveTranslate,
 }: DetailModalProps) {
   const posterFileRef = React.useRef<HTMLInputElement>(null);
   const [selectedSeasonNum, setSelectedSeasonNum] = useState(1);
@@ -93,7 +109,7 @@ export function DetailModal({
 
   // Subtitle form
   const [subLang, setSubLang] = useState('en');
-  const [subMode, setSubMode] = useState<'file' | 'url'>('file');
+  const [subMode, setSubMode] = useState<'ai' | 'file' | 'url'>('ai');
   const [subFile, setSubFile] = useState<File | null>(null);
   const [subUrl, setSubUrl] = useState('');
   const [subDefault, setSubDefault] = useState(false);
@@ -108,13 +124,15 @@ export function DetailModal({
   const [editResolution, setEditResolution] = useState('');
   const [editStreamUrl, setEditStreamUrl] = useState('');
   const [editType, setEditType] = useState<'movie' | 'series' | 'personal'>('movie');
+  const [editIsPublic, setEditIsPublic] = useState(false);
+  const [togglingVisibility, setTogglingVisibility] = useState(false);
 
   // Episode form
   const [epSeason, setEpSeason] = useState('1');
   const [epNumber, setEpNumber] = useState('1');
   const [epTitle, setEpTitle] = useState('');
   const [epOverview, setEpOverview] = useState('');
-  const [epRuntime, setEpRuntime] = useState('45');
+  const [epRuntime, setEpRuntime] = useState('');
   const [epUrl, setEpUrl] = useState('');
   const [epStillUrl, setEpStillUrl] = useState('');
 
@@ -129,6 +147,7 @@ export function DetailModal({
     setSubFile(null);
     setSubUrl('');
     setSubDefault(false);
+    setEpRuntime('');
     setEpStillUrl('');
     setSelectedSeasonNum(item.seasons?.[0]?.seasonNumber ?? 1);
     setEditTitle(item.title);
@@ -139,6 +158,7 @@ export function DetailModal({
     setEditResolution(item.resolution ?? '');
     setEditStreamUrl(item.storageKey?.startsWith('url:') ? item.storageKey.slice(4) : '');
     setEditType(item.mediaType);
+    setEditIsPublic(Boolean(item.isPublic));
   }, [item]);
 
   useEffect(() => {
@@ -153,18 +173,28 @@ export function DetailModal({
   if (!item) return null;
 
   const isShowcase = item.id.startsWith('showcase-');
+  const canEdit = isAuthenticated && !isShowcase && item.canEdit !== false;
   const activeSeason = item.seasons?.find((s) => s.seasonNumber === selectedSeasonNum) ?? item.seasons?.[0];
   const progress = item.progress;
   const canResume = Boolean(progress && progress.percentComplete > 1 && progress.percentComplete < 92);
+
+  const totalEpisodes = (item.seasons ?? []).reduce((sum, s) => sum + s.episodes.length, 0);
 
   const metaParts = [
     item.releaseYear ? String(item.releaseYear) : null,
     item.contentRating ?? null,
     item.genres.length > 0 ? item.genres.join(', ') : null,
     item.mediaType === 'series' || item.mediaType === 'personal'
-      ? `${item.seasons?.length ?? 0} Season${(item.seasons?.length ?? 0) === 1 ? '' : 's'}`
+      ? `${item.seasons?.length ?? 0} Season${(item.seasons?.length ?? 0) === 1 ? '' : 's'} · ${totalEpisodes} Episode${totalEpisodes === 1 ? '' : 's'}`
       : formatRuntime(item.runtimeMinutes) || null,
     item.resolution ?? null,
+    !isShowcase
+      ? item.isPublic
+        ? item.ownerName && item.ownerName !== 'You'
+          ? `Public · Shared by ${item.ownerName}`
+          : 'Public'
+        : 'Private'
+      : null,
   ].filter(Boolean);
 
   const handleSaveEdit = async (e: React.FormEvent) => {
@@ -189,6 +219,7 @@ export function DetailModal({
         resolution: editResolution.trim() || null,
         streamUrl: editStreamUrl.trim() || undefined,
         mediaType: editType,
+        isPublic: editIsPublic,
       });
       setEditing(false);
     } finally {
@@ -212,6 +243,7 @@ export function DetailModal({
       });
       setEpTitle('');
       setEpOverview('');
+      setEpRuntime('');
       setEpUrl('');
       setEpStillUrl('');
       setShowAddEpisode(false);
@@ -227,13 +259,20 @@ export function DetailModal({
     const langMeta = SUBTITLE_LANGUAGES.find((l) => l.code === subLang) ?? SUBTITLE_LANGUAGES[0]!;
     setSubBusy(true);
     try {
-      const ok = await onAddSubtitle(item.id, {
-        language: langMeta.code,
-        label: langMeta.label,
-        file: subMode === 'file' ? subFile : null,
-        subtitleUrl: subMode === 'url' ? subUrl.trim() : undefined,
-        isDefault: subDefault,
-      });
+      const ok =
+        subMode === 'ai'
+          ? await onGenerateAiSubtitle(item.id, {
+              language: langMeta.code,
+              label: langMeta.label,
+              isDefault: subDefault,
+            })
+          : await onAddSubtitle(item.id, {
+              language: langMeta.code,
+              label: langMeta.label,
+              file: subMode === 'file' ? subFile : null,
+              subtitleUrl: subMode === 'url' ? subUrl.trim() : undefined,
+              isDefault: subDefault,
+            });
       if (ok) {
         setSubFile(null);
         setSubUrl('');
@@ -325,7 +364,40 @@ export function DetailModal({
               </button>
 
               {isAuthenticated && !isShowcase && (
+                <button
+                  type="button"
+                  onClick={() => setShowCollections((v) => !v)}
+                  className="p-2.5 rounded-lg bg-white/10 hover:bg-white/18 text-white transition-colors cursor-pointer"
+                  aria-label="Manage collections"
+                  title="Collections"
+                >
+                  <FolderPlus className="w-4 h-4" />
+                </button>
+              )}
+
+              {canEdit && (
                 <>
+                  <button
+                    type="button"
+                    disabled={togglingVisibility}
+                    onClick={async () => {
+                      setTogglingVisibility(true);
+                      try {
+                        await onToggleVisibility(item.id, !item.isPublic);
+                      } finally {
+                        setTogglingVisibility(false);
+                      }
+                    }}
+                    className={`flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                      item.isPublic
+                        ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-400/30'
+                        : 'bg-white/10 hover:bg-white/18 text-white'
+                    }`}
+                    title={item.isPublic ? 'Click to make Private' : 'Click to make Public'}
+                  >
+                    {item.isPublic ? <Globe className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
+                    {item.isPublic ? 'Public' : 'Private'}
+                  </button>
                   <button
                     type="button"
                     onClick={() => onAttachMedia(item)}
@@ -360,15 +432,6 @@ export function DetailModal({
                     title="Change preview image"
                   >
                     <ImageIcon className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowCollections((v) => !v)}
-                    className="p-2.5 rounded-lg bg-white/10 hover:bg-white/18 text-white transition-colors cursor-pointer"
-                    aria-label="Manage collections"
-                    title="Collections"
-                  >
-                    <FolderPlus className="w-4 h-4" />
                   </button>
                   <button
                     type="button"
@@ -482,6 +545,35 @@ export function DetailModal({
                     placeholder="4K HDR"
                     className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
                   />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs text-[#A1A1AA] mb-1">Visibility</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditIsPublic(false)}
+                      className={`flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer transition-colors ${
+                        !editIsPublic
+                          ? 'bg-white/12 border-[#E11D48] text-white'
+                          : 'bg-[#101014] border-white/10 text-[#A1A1AA] hover:text-white'
+                      }`}
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      Private (Only you)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditIsPublic(true)}
+                      className={`flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer transition-colors ${
+                        editIsPublic
+                          ? 'bg-white/12 border-[#E11D48] text-white'
+                          : 'bg-[#101014] border-white/10 text-[#A1A1AA] hover:text-white'
+                      }`}
+                    >
+                      <Globe className="w-3.5 h-3.5" />
+                      Public (All users)
+                    </button>
+                  </div>
                 </div>
               </div>
               <div>
@@ -608,7 +700,7 @@ export function DetailModal({
           )}
 
           {/* Subtitles (English / French / Spanish) */}
-          {isAuthenticated && !isShowcase && (
+          {canEdit && (
             <div className="pt-4 border-t border-white/8 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
@@ -620,14 +712,24 @@ export function DetailModal({
                       : 'None attached'}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowAddSubtitle((v) => !v)}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Add Subtitle
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onOpenLiveTranslate(item)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer"
+                  >
+                    <Languages className="w-3.5 h-3.5 text-[#E11D48]" />
+                    Live Translate
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddSubtitle((v) => !v)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Subtitle
+                  </button>
+                </div>
               </div>
 
               {subtitleTracks.length > 0 && (
@@ -682,12 +784,22 @@ export function DetailModal({
                       <div className="flex items-center gap-1 p-1 rounded-lg bg-[#101014] border border-white/10">
                         <button
                           type="button"
+                          onClick={() => setSubMode('ai')}
+                          className={`flex-1 py-1.5 rounded text-xs font-medium cursor-pointer transition-colors flex items-center justify-center gap-1 ${
+                            subMode === 'ai' ? 'bg-[#E11D48] text-white' : 'text-[#A1A1AA] hover:text-white'
+                          }`}
+                        >
+                          <Sparkles className="w-3 h-3" />
+                          AI Generate
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => setSubMode('file')}
                           className={`flex-1 py-1.5 rounded text-xs font-medium cursor-pointer transition-colors ${
                             subMode === 'file' ? 'bg-white/12 text-white' : 'text-[#A1A1AA] hover:text-white'
                           }`}
                         >
-                          Upload .vtt / .srt
+                          Upload
                         </button>
                         <button
                           type="button"
@@ -696,13 +808,29 @@ export function DetailModal({
                             subMode === 'url' ? 'bg-white/12 text-white' : 'text-[#A1A1AA] hover:text-white'
                           }`}
                         >
-                          Subtitle URL
+                          URL
                         </button>
                       </div>
                     </div>
                   </div>
 
-                  {subMode === 'file' ? (
+                  {subMode === 'ai' ? (
+                    <div className="px-3 py-2.5 rounded-lg bg-[#101014] border border-white/8 text-xs text-[#A1A1AA] leading-relaxed">
+                      Extracts audio from your uploaded video (or direct/kDrive/pCloud link), transcribes speech, and generates synced{' '}
+                      <span className="text-white font-medium">
+                        {SUBTITLE_LANGUAGES.find((l) => l.code === subLang)?.label ?? 'English'}
+                      </span>{' '}
+                      WebVTT subtitles automatically (up to 20 minutes per pass). For embedded links like YouTube, use{' '}
+                      <button
+                        type="button"
+                        onClick={() => onOpenLiveTranslate(item)}
+                        className="text-[#FDA4AF] underline hover:text-white cursor-pointer"
+                      >
+                        Live Translate
+                      </button>
+                      .
+                    </div>
+                  ) : subMode === 'file' ? (
                     <div>
                       <label className="block text-xs text-[#A1A1AA] mb-1">
                         Subtitle file (.srt is automatically converted to WebVTT)
@@ -747,10 +875,20 @@ export function DetailModal({
                       </button>
                       <button
                         type="submit"
-                        disabled={subBusy || (subMode === 'file' ? !subFile : !subUrl.trim())}
-                        className="px-4 py-1.5 rounded-lg bg-[#F4F4F5] hover:bg-white text-[#09090B] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        disabled={
+                          subBusy ||
+                          (subMode === 'file' ? !subFile : subMode === 'url' ? !subUrl.trim() : false)
+                        }
+                        className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#F4F4F5] hover:bg-white text-[#09090B] text-xs font-semibold cursor-pointer disabled:opacity-50"
                       >
-                        {subBusy ? 'Saving...' : 'Save Subtitle'}
+                        {subBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        {subMode === 'ai'
+                          ? subBusy
+                            ? 'Generating...'
+                            : 'Generate AI Subtitles'
+                          : subBusy
+                            ? 'Saving...'
+                            : 'Save Subtitle'}
                       </button>
                     </div>
                   </div>
@@ -765,7 +903,7 @@ export function DetailModal({
               <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
                 <div className="flex items-center gap-2 flex-wrap">
                   <h3 className="font-display text-lg font-bold text-white mr-1">
-                    {item.mediaType === 'personal' ? 'Episodes & Clips' : 'Episodes'}
+                    {item.mediaType === 'personal' ? 'Seasons & Episodes' : 'Seasons & Episodes'}
                   </h3>
                   {(item.seasons ?? []).map((s) => (
                     <button
@@ -778,11 +916,11 @@ export function DetailModal({
                           : 'text-[#A1A1AA] hover:text-white hover:bg-white/6'
                       }`}
                     >
-                      Season {s.seasonNumber}
+                      Season {s.seasonNumber} ({s.episodes.length} {s.episodes.length === 1 ? 'Ep' : 'Eps'})
                     </button>
                   ))}
                 </div>
-                {isAuthenticated && !isShowcase && (
+                {canEdit && (
                   <button
                     type="button"
                     onClick={() => setShowAddEpisode((v) => !v)}
@@ -799,56 +937,83 @@ export function DetailModal({
                   onSubmit={handleAddEp}
                   className="mb-4 p-4 rounded-xl bg-[#18181C] border border-white/10 grid grid-cols-1 sm:grid-cols-3 gap-3"
                 >
-                  <input
-                    type="number"
-                    min={1}
-                    value={epSeason}
-                    onChange={(e) => setEpSeason(e.target.value)}
-                    placeholder="Season #"
-                    className="px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono"
-                  />
-                  <input
-                    type="number"
-                    min={1}
-                    value={epNumber}
-                    onChange={(e) => setEpNumber(e.target.value)}
-                    placeholder="Episode #"
-                    className="px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono"
-                  />
-                  <input
-                    type="number"
-                    min={1}
-                    value={epRuntime}
-                    onChange={(e) => setEpRuntime(e.target.value)}
-                    placeholder="Minutes"
-                    className="px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono"
-                  />
-                  <input
-                    required
-                    value={epTitle}
-                    onChange={(e) => setEpTitle(e.target.value)}
-                    placeholder="Episode title"
-                    className="sm:col-span-2 px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white"
-                  />
-                  <input
-                    value={epUrl}
-                    onChange={(e) => setEpUrl(e.target.value)}
-                    placeholder="Stream URL (YouTube, Drive, etc.)"
-                    className="px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono"
-                  />
-                  <input
-                    value={epStillUrl}
-                    onChange={(e) => setEpStillUrl(e.target.value)}
-                    placeholder="Preview image URL (optional — auto-fetched for YouTube/Vimeo/kDrive)"
-                    className="sm:col-span-3 px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono"
-                  />
-                  <textarea
-                    rows={2}
-                    value={epOverview}
-                    onChange={(e) => setEpOverview(e.target.value)}
-                    placeholder="Episode summary"
-                    className="sm:col-span-3 px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white"
-                  />
+                  <div>
+                    <label className="block text-[11px] text-[#A1A1AA] mb-1">Season #</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={epSeason}
+                      onChange={(e) => setEpSeason(e.target.value)}
+                      placeholder="1"
+                      className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[#A1A1AA] mb-1">Episode #</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={epNumber}
+                      onChange={(e) => setEpNumber(e.target.value)}
+                      placeholder="1"
+                      className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[#A1A1AA] mb-1">
+                      Duration (min · auto if blank)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={epRuntime}
+                      onChange={(e) => setEpRuntime(e.target.value)}
+                      placeholder="Auto"
+                      className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] text-[#A1A1AA] mb-1">
+                      Episode Title <span className="text-[#E11D48]">*</span>
+                    </label>
+                    <input
+                      required
+                      value={epTitle}
+                      onChange={(e) => setEpTitle(e.target.value)}
+                      placeholder="Episode title"
+                      className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[#A1A1AA] mb-1">Stream URL (optional)</label>
+                    <input
+                      value={epUrl}
+                      onChange={(e) => setEpUrl(e.target.value)}
+                      placeholder="YouTube, Drive, etc."
+                      className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="block text-[11px] text-[#A1A1AA] mb-1">
+                      Preview Image URL (optional — auto-fetched for YouTube/Vimeo/kDrive)
+                    </label>
+                    <input
+                      value={epStillUrl}
+                      onChange={(e) => setEpStillUrl(e.target.value)}
+                      placeholder="https://..."
+                      className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="block text-[11px] text-[#A1A1AA] mb-1">Episode Summary</label>
+                    <textarea
+                      rows={2}
+                      value={epOverview}
+                      onChange={(e) => setEpOverview(e.target.value)}
+                      placeholder="Episode summary"
+                      className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
                   <div className="sm:col-span-3 flex justify-end gap-2">
                     <button
                       type="button"
@@ -871,7 +1036,7 @@ export function DetailModal({
               <div className="divide-y divide-white/8">
                 {(activeSeason?.episodes ?? []).length === 0 ? (
                   <p className="py-6 text-sm text-[#71717A]">
-                    No episodes added yet. Add child episodes under this parent {item.mediaType === 'personal' ? 'personal series' : 'TV show'} above.
+                    No episodes added yet. Click Add Episode above to set Season #, Episode #, and video source.
                   </p>
                 ) : (
                   (activeSeason?.episodes ?? []).map((ep) => (
@@ -879,8 +1044,8 @@ export function DetailModal({
                       key={ep.id}
                       className="py-3.5 flex items-center gap-4 group/ep hover:bg-white/[0.03] px-2 rounded-lg transition-colors"
                     >
-                      <span className="font-mono tabular-nums text-sm text-[#71717A] w-7 shrink-0 text-center">
-                        {String(ep.episodeNumber).padStart(2, '0')}
+                      <span className="font-mono tabular-nums text-xs text-[#A1A1AA] w-16 shrink-0">
+                        S{String(activeSeason?.seasonNumber ?? 1).padStart(2, '0')} · E{String(ep.episodeNumber).padStart(2, '0')}
                       </span>
                       <button
                         type="button"
@@ -924,7 +1089,7 @@ export function DetailModal({
                         </div>
                         <p className="text-xs text-[#A1A1AA] line-clamp-2 mt-1">{ep.overview}</p>
                       </div>
-                      {isAuthenticated && !isShowcase && (
+                      {canEdit && (
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
