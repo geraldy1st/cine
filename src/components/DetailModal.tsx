@@ -6,12 +6,9 @@ import {
   Globe,
   Heart,
   Image as ImageIcon,
-  Languages,
-  Loader2,
   Lock,
   Play,
   Plus,
-  Sparkles,
   Subtitles,
   Trash2,
   Upload,
@@ -62,12 +59,6 @@ interface DetailModalProps {
     isDefault?: boolean;
   }) => Promise<boolean>;
   onDeleteSubtitle: (itemId: string, trackId: string) => Promise<void>;
-  onGenerateAiSubtitle: (itemId: string, payload: {
-    language: string;
-    label: string;
-    isDefault?: boolean;
-  }) => Promise<boolean>;
-  onOpenLiveTranslate: (item: MediaItemDTO) => void;
 }
 
 const SUBTITLE_LANGUAGES = [
@@ -93,8 +84,6 @@ export function DetailModal({
   onUploadPoster,
   onAddSubtitle,
   onDeleteSubtitle,
-  onGenerateAiSubtitle,
-  onOpenLiveTranslate,
 }: DetailModalProps) {
   const posterFileRef = React.useRef<HTMLInputElement>(null);
   const [selectedSeasonNum, setSelectedSeasonNum] = useState(1);
@@ -109,7 +98,7 @@ export function DetailModal({
 
   // Subtitle form
   const [subLang, setSubLang] = useState('en');
-  const [subMode, setSubMode] = useState<'ai' | 'file' | 'url'>('ai');
+  const [subMode, setSubMode] = useState<'file' | 'url'>('file');
   const [subFile, setSubFile] = useState<File | null>(null);
   const [subUrl, setSubUrl] = useState('');
   const [subDefault, setSubDefault] = useState(false);
@@ -259,20 +248,13 @@ export function DetailModal({
     const langMeta = SUBTITLE_LANGUAGES.find((l) => l.code === subLang) ?? SUBTITLE_LANGUAGES[0]!;
     setSubBusy(true);
     try {
-      const ok =
-        subMode === 'ai'
-          ? await onGenerateAiSubtitle(item.id, {
-              language: langMeta.code,
-              label: langMeta.label,
-              isDefault: subDefault,
-            })
-          : await onAddSubtitle(item.id, {
-              language: langMeta.code,
-              label: langMeta.label,
-              file: subMode === 'file' ? subFile : null,
-              subtitleUrl: subMode === 'url' ? subUrl.trim() : undefined,
-              isDefault: subDefault,
-            });
+      const ok = await onAddSubtitle(item.id, {
+        language: langMeta.code,
+        label: langMeta.label,
+        file: subMode === 'file' ? subFile : null,
+        subtitleUrl: subMode === 'url' ? subUrl.trim() : undefined,
+        isDefault: subDefault,
+      });
       if (ok) {
         setSubFile(null);
         setSubUrl('');
@@ -712,24 +694,14 @@ export function DetailModal({
                       : 'None attached'}
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onOpenLiveTranslate(item)}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer"
-                  >
-                    <Languages className="w-3.5 h-3.5 text-[#E11D48]" />
-                    Live Translate
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowAddSubtitle((v) => !v)}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Add Subtitle
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAddSubtitle((v) => !v)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Subtitle
+                </button>
               </div>
 
               {subtitleTracks.length > 0 && (
@@ -784,22 +756,12 @@ export function DetailModal({
                       <div className="flex items-center gap-1 p-1 rounded-lg bg-[#101014] border border-white/10">
                         <button
                           type="button"
-                          onClick={() => setSubMode('ai')}
-                          className={`flex-1 py-1.5 rounded text-xs font-medium cursor-pointer transition-colors flex items-center justify-center gap-1 ${
-                            subMode === 'ai' ? 'bg-[#E11D48] text-white' : 'text-[#A1A1AA] hover:text-white'
-                          }`}
-                        >
-                          <Sparkles className="w-3 h-3" />
-                          AI Generate
-                        </button>
-                        <button
-                          type="button"
                           onClick={() => setSubMode('file')}
                           className={`flex-1 py-1.5 rounded text-xs font-medium cursor-pointer transition-colors ${
                             subMode === 'file' ? 'bg-white/12 text-white' : 'text-[#A1A1AA] hover:text-white'
                           }`}
                         >
-                          Upload
+                          Upload .vtt / .srt
                         </button>
                         <button
                           type="button"
@@ -808,29 +770,13 @@ export function DetailModal({
                             subMode === 'url' ? 'bg-white/12 text-white' : 'text-[#A1A1AA] hover:text-white'
                           }`}
                         >
-                          URL
+                          Subtitle URL
                         </button>
                       </div>
                     </div>
                   </div>
 
-                  {subMode === 'ai' ? (
-                    <div className="px-3 py-2.5 rounded-lg bg-[#101014] border border-white/8 text-xs text-[#A1A1AA] leading-relaxed">
-                      Extracts audio from your uploaded video (or direct/kDrive/pCloud link), transcribes speech, and generates synced{' '}
-                      <span className="text-white font-medium">
-                        {SUBTITLE_LANGUAGES.find((l) => l.code === subLang)?.label ?? 'English'}
-                      </span>{' '}
-                      WebVTT subtitles automatically (up to 20 minutes per pass). For embedded links like YouTube, use{' '}
-                      <button
-                        type="button"
-                        onClick={() => onOpenLiveTranslate(item)}
-                        className="text-[#FDA4AF] underline hover:text-white cursor-pointer"
-                      >
-                        Live Translate
-                      </button>
-                      .
-                    </div>
-                  ) : subMode === 'file' ? (
+                  {subMode === 'file' ? (
                     <div>
                       <label className="block text-xs text-[#A1A1AA] mb-1">
                         Subtitle file (.srt is automatically converted to WebVTT)
@@ -875,20 +821,10 @@ export function DetailModal({
                       </button>
                       <button
                         type="submit"
-                        disabled={
-                          subBusy ||
-                          (subMode === 'file' ? !subFile : subMode === 'url' ? !subUrl.trim() : false)
-                        }
-                        className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#F4F4F5] hover:bg-white text-[#09090B] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        disabled={subBusy || (subMode === 'file' ? !subFile : !subUrl.trim())}
+                        className="px-4 py-1.5 rounded-lg bg-[#F4F4F5] hover:bg-white text-[#09090B] text-xs font-semibold cursor-pointer disabled:opacity-50"
                       >
-                        {subBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                        {subMode === 'ai'
-                          ? subBusy
-                            ? 'Generating...'
-                            : 'Generate AI Subtitles'
-                          : subBusy
-                            ? 'Saving...'
-                            : 'Save Subtitle'}
+                        {subBusy ? 'Saving...' : 'Save Subtitle'}
                       </button>
                     </div>
                   </div>

@@ -28,7 +28,7 @@ import { AuthModal } from './components/AuthModal.tsx';
 import { LibraryView } from './components/LibraryView.tsx';
 import { ProfileView } from './components/ProfileView.tsx';
 import { AdminDashboardView } from './components/AdminDashboardView.tsx';
-import { LiveTranslatePanel } from './components/LiveTranslatePanel.tsx';
+import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 
 interface ActivePlayback {
   item: MediaItemDTO;
@@ -65,11 +65,6 @@ export default function App() {
     attachItem: MediaItemDTO | null;
     attachEpisode: EpisodeDTO | null;
   }>({ open: false, attachItem: null, attachEpisode: null });
-  const [liveTranslateState, setLiveTranslateState] = useState<{
-    open: boolean;
-    item: MediaItemDTO | null;
-    episode: EpisodeDTO | null;
-  }>({ open: false, item: null, episode: null });
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const showToast = useCallback((text: string, tone: 'ok' | 'error' = 'ok') => {
@@ -445,71 +440,6 @@ export default function App() {
     }
   };
 
-  const handleGenerateAiSubtitle = async (
-    itemId: string,
-    payload: { language: string; label: string; isDefault?: boolean },
-  ): Promise<boolean> => {
-    try {
-      const res = await authFetch(`/api/media/${itemId}/subtitles/generate`, {
-        method: 'POST',
-        body: JSON.stringify({
-          language: payload.language,
-          label: payload.label,
-          isDefault: Boolean(payload.isDefault),
-        }),
-      });
-      const data = (await res.json()) as {
-        cueCount?: number;
-        truncated?: boolean;
-        error?: string;
-      };
-      if (!res.ok) {
-        showToast(data.error || 'Could not generate AI subtitles.', 'error');
-        return false;
-      }
-      const suffix = data.truncated ? ' (first 20 minutes)' : '';
-      showToast(
-        `${payload.label} AI subtitles generated (${data.cueCount ?? 0} cues)${suffix}.`,
-      );
-      await loadAccountData();
-      return true;
-    } catch {
-      showToast('Failed to generate AI subtitles.', 'error');
-      return false;
-    }
-  };
-
-  const handleSaveLiveCaptions = async (payload: {
-    language: string;
-    label: string;
-    captions: Array<{ startSec: number; endSec: number; text: string }>;
-  }): Promise<boolean> => {
-    const targetItem = liveTranslateState.item;
-    if (!targetItem || targetItem.id.startsWith('showcase-')) return false;
-    try {
-      const res = await authFetch(`/api/media/${targetItem.id}/subtitles/from-captions`, {
-        method: 'POST',
-        body: JSON.stringify({
-          language: payload.language,
-          label: payload.label,
-          episodeId: liveTranslateState.episode?.id ?? null,
-          captions: payload.captions,
-        }),
-      });
-      const data = (await res.json()) as { cueCount?: number; error?: string };
-      if (!res.ok) {
-        showToast(data.error || 'Could not save live captions.', 'error');
-        return false;
-      }
-      showToast(`Saved ${data.cueCount ?? 0} live captions as ${payload.label}.`);
-      await loadAccountData();
-      return true;
-    } catch {
-      showToast('Failed to save live captions.', 'error');
-      return false;
-    }
-  };
-
   const handleDeleteSubtitle = async (itemId: string, trackId: string) => {
     const res = await authFetch(`/api/media/${itemId}/subtitles/${trackId}`, {
       method: 'DELETE',
@@ -874,10 +804,6 @@ export default function App() {
         onUploadPoster={handleUploadPoster}
         onAddSubtitle={handleAddSubtitle}
         onDeleteSubtitle={handleDeleteSubtitle}
-        onGenerateAiSubtitle={handleGenerateAiSubtitle}
-        onOpenLiveTranslate={(item) =>
-          setLiveTranslateState({ open: true, item, episode: null })
-        }
       />
 
       {playback && (
@@ -905,13 +831,6 @@ export default function App() {
                   })
               : undefined
           }
-          onOpenLiveTranslate={() =>
-            setLiveTranslateState({
-              open: true,
-              item: playback.item,
-              episode: playback.episode,
-            })
-          }
         />
       )}
 
@@ -938,28 +857,7 @@ export default function App() {
         onSuccess={() => showToast('Signed in to CINEVAULT.')}
       />
 
-      <LiveTranslatePanel
-        open={liveTranslateState.open}
-        mediaTitle={
-          liveTranslateState.item
-            ? liveTranslateState.episode
-              ? `${liveTranslateState.item.title} · E${liveTranslateState.episode.episodeNumber}`
-              : liveTranslateState.item.title
-            : undefined
-        }
-        mediaItemId={liveTranslateState.item?.id ?? null}
-        episodeId={liveTranslateState.episode?.id ?? null}
-        canSaveSubtitles={Boolean(
-          user &&
-            liveTranslateState.item &&
-            !liveTranslateState.item.id.startsWith('showcase-') &&
-            liveTranslateState.item.canEdit !== false,
-        )}
-        isAuthenticated={Boolean(user)}
-        onClose={() => setLiveTranslateState({ open: false, item: null, episode: null })}
-        onOpenAuth={() => setAuthOpen(true)}
-        onSaveCaptions={handleSaveLiveCaptions}
-      />
+      <OfflineIndicator />
 
       {/* Toast Stack */}
       <div className="fixed bottom-20 md:bottom-6 right-5 z-[70] flex flex-col gap-2 pointer-events-none">

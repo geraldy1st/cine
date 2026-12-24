@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Film, FolderOpen, Home, Shield, Tv, User } from 'lucide-react';
 import type { AppView, UserProfile } from '../types/media.ts';
+import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 interface NavbarProps {
   activeView: AppView;
@@ -78,7 +79,8 @@ export function Navbar({ activeView, onNavigate, user, onOpenAuth }: NavbarProps
             )}
           </nav>
 
-          <div className="flex items-center shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <PWAInstallButton />
             {user ? (
               <button
                 type="button"
