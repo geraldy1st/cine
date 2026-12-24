@@ -753,6 +753,7 @@ export async function getOwnedEpisode(userId: string, episodeId: string, isAdmin
 
 export async function createSeasonAndEpisode(input: {
   userId: string;
+  isAdmin?: boolean;
   seriesId: string;
   seasonNumber: number;
   seasonTitle?: string;
@@ -767,7 +768,7 @@ export async function createSeasonAndEpisode(input: {
   fileSizeBytes?: number | null;
 }) {
   try {
-    const series = await getOwnedMediaItem(input.userId, input.seriesId);
+    const series = await getOwnedMediaItem(input.userId, input.seriesId, Boolean(input.isAdmin));
     if (!series) return null;
 
     let [season] = await db
@@ -809,6 +810,17 @@ export async function createSeasonAndEpisode(input: {
     return { season, episode };
   } catch (error) {
     wrapDbError('createSeasonAndEpisode', error);
+  }
+}
+
+export async function deleteEpisodeRecord(userId: string, seriesId: string, episodeId: string, isAdmin = false) {
+  try {
+    const ep = await getOwnedEpisode(userId, episodeId, isAdmin);
+    if (!ep || ep.seriesId !== seriesId) return null;
+    const [deleted] = await db.delete(episodes).where(eq(episodes.id, episodeId)).returning();
+    return deleted ?? null;
+  } catch (error) {
+    wrapDbError('deleteEpisodeRecord', error);
   }
 }
 
@@ -1238,3 +1250,96 @@ export async function getAdminOverview() {
     wrapDbError('getAdminOverview', error);
   }
 }
+
+export async function upsertSubtitleTrackRecord(input: {
+  mediaItemId: string;
+  episodeId?: string | null;
+  language: string;
+  label: string;
+  format: string;
+  trackRef: string;
+  isDefault?: boolean;
+}) {
+  try {
+    const epCondition = input.episodeId
+      ? eq(mediaTracks.episodeId, input.episodeId)
+      : isNull(mediaTracks.episodeId);
+
+    const existing = await db
+      .select()
+      .from(mediaTracks)
+      .where(
+        and(
+          eq(mediaTracks.mediaItemId, input.mediaItemId),
+          epCondition,
+          eq(mediaTracks.trackType, 'subtitle'),
+          eq(mediaTracks.language, input.language),
+        ),
+      );
+
+    if (input.isDefault) {
+      await db
+        .update(mediaTracks)
+        .set({ isDefault: false })
+        .where(
+          and(
+            eq(mediaTracks.mediaItemId, input.mediaItemId),
+            epCondition,
+            eq(mediaTracks.trackType, 'subtitle'),
+          ),
+        );
+    }
+
+    const previousRef = existing[0]?.trackRef ?? null;
+
+    if (existing[0]) {
+      const [updated] = await db
+        .update(mediaTracks)
+        .set({
+          label: input.label,
+          format: input.format,
+          trackRef: input.trackRef,
+          isDefault: Boolean(input.isDefault),
+        })
+        .where(eq(mediaTracks.id, existing[0].id))
+        .returning();
+      return { track: updated!, previousRef };
+    }
+
+    const [created] = await db
+      .insert(mediaTracks)
+      .values({
+        mediaItemId: input.mediaItemId,
+        episodeId: input.episodeId ?? null,
+        trackType: 'subtitle',
+        language: input.language,
+        label: input.label,
+        format: input.format,
+        trackRef: input.trackRef,
+        isDefault: Boolean(input.isDefault),
+      })
+      .returning();
+    return { track: created!, previousRef: null };
+  } catch (error) {
+    wrapDbError('upsertSubtitleTrackRecord', error);
+  }
+}
+
+export async function deleteSubtitleTrackRecord(mediaItemId: string, trackId: string) {
+  try {
+    const [deleted] = await db
+      .delete(mediaTracks)
+      .where(
+        and(
+          eq(mediaTracks.id, trackId),
+          eq(mediaTracks.mediaItemId, mediaItemId),
+          eq(mediaTracks.trackType, 'subtitle'),
+        ),
+      )
+      .returning();
+    return deleted ?? null;
+  } catch (error) {
+    wrapDbError('deleteSubtitleTrackRecord', error);
+  }
+}
+

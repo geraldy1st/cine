@@ -3,6 +3,7 @@ export type CloudProvider =
   | 'dropbox'
   | 'mega'
   | 'pcloud'
+  | 'kdrive'
   | 'onedrive'
   | 'youtube'
   | 'vimeo'
@@ -19,8 +20,11 @@ export interface ParsedCloudLink {
   renderMode: StreamRenderMode;
   originalUrl: string;
   playbackUrl: string;
+  thumbnailUrl?: string;
   fileId?: string;
   pcloudRegion?: 'us' | 'eu';
+  kdriveDriveId?: string;
+  kdriveShareToken?: string;
   needsServerResolve?: boolean;
   hint: string;
   error?: string;
@@ -31,6 +35,7 @@ export const SUPPORTED_CLOUD_PROVIDERS: Array<{ id: CloudProvider; label: string
   { id: 'dropbox', label: 'Dropbox', mode: 'Direct player' },
   { id: 'mega', label: 'MEGA', mode: 'Encrypted embed' },
   { id: 'pcloud', label: 'pCloud', mode: 'Direct stream' },
+  { id: 'kdrive', label: 'Infomaniak kDrive', mode: 'Direct stream' },
   { id: 'onedrive', label: 'OneDrive', mode: 'Embedded player' },
   { id: 'youtube', label: 'YouTube', mode: 'Embedded player' },
   { id: 'vimeo', label: 'Vimeo', mode: 'Embedded player' },
@@ -88,6 +93,7 @@ export function parseCloudStreamLink(rawInput: string): ParsedCloudLink {
       renderMode: 'embed',
       originalUrl: trimmed,
       playbackUrl: `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/preview`,
+      thumbnailUrl: `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w1000`,
       fileId,
       hint: 'Google Drive sharing must be set to "Anyone with the link" (Viewer).',
     };
@@ -209,6 +215,46 @@ export function parseCloudStreamLink(rawInput: string): ParsedCloudLink {
     };
   }
 
+  // 4b. Infomaniak kDrive
+  if (
+    host === 'kdrive.infomaniak.com' ||
+    host === 'drive.infomaniak.com' ||
+    (host === 'ksuite.infomaniak.com' && pathname.startsWith('/kdrive/'))
+  ) {
+    const shareMatch = pathname.match(
+      /(?:^\/kdrive)?\/app\/share\/(\d{1,20})\/([A-Za-z0-9-]{8,64})(?:\/(?:preview\/[a-z]+\/|files\/)(\d{1,20}))?\/?$/i,
+    );
+    if (!shareMatch) {
+      return {
+        ...baseInvalid,
+        provider: 'kdrive',
+        providerLabel: 'Infomaniak kDrive',
+        renderMode: 'video',
+        error:
+          'Paste a public kDrive share link (containing /app/share/<drive-id>/<share-id>). Private drive links cannot stream without WebDAV.',
+      };
+    }
+    const driveId = shareMatch[1];
+    const shareToken = shareMatch[2];
+    const fileId = shareMatch[3] || undefined;
+    return {
+      valid: true,
+      provider: 'kdrive',
+      providerLabel: 'Infomaniak kDrive',
+      renderMode: 'video',
+      originalUrl: trimmed,
+      playbackUrl: parsed.toString(),
+      thumbnailUrl: fileId
+        ? `https://kdrive.infomaniak.com/2/app/${encodeURIComponent(driveId)}/share/${encodeURIComponent(shareToken)}/files/${encodeURIComponent(fileId)}/thumbnail`
+        : undefined,
+      fileId,
+      kdriveDriveId: driveId,
+      kdriveShareToken: shareToken,
+      needsServerResolve: true,
+      hint: 'CINEVAULT resolves the kDrive public link to a direct video stream when playback starts.',
+    };
+  }
+
   // 5. OneDrive
   if (host === 'onedrive.live.com' || host === '1drv.ms') {
     if (host === 'onedrive.live.com') {
@@ -257,6 +303,7 @@ export function parseCloudStreamLink(rawInput: string): ParsedCloudLink {
         renderMode: 'embed',
         originalUrl: trimmed,
         playbackUrl: `https://www.youtube-nocookie.com/embed/${vid}?autoplay=1&rel=0`,
+        thumbnailUrl: `https://i.ytimg.com/vi/${encodeURIComponent(vid)}/hqdefault.jpg`,
         fileId: vid,
         hint: 'Plays via YouTube privacy-enhanced embedded player.',
       };

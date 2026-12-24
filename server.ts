@@ -18,8 +18,10 @@ import {
   createSeasonAndEpisode,
   createUploadJobRecord,
   deleteCollectionRecord,
+  deleteEpisodeRecord,
   deleteMediaItemRecord,
   deleteMediaServerRecord,
+  deleteSubtitleTrackRecord,
   getAdminOverview,
   getOwnedEpisode,
   getOwnedMediaItem,
@@ -32,10 +34,12 @@ import {
   updateMediaItemRecord,
   updateServerStatus,
   updateUserProfileRecord,
+  upsertSubtitleTrackRecord,
   upsertWatchProgress,
 } from './src/db/repository.ts';
 import {
   ALLOWED_IMAGE_EXTENSIONS,
+  ALLOWED_SUBTITLE_EXTENSIONS,
   ALLOWED_VIDEO_EXTENSIONS,
   decryptCredentials,
   encryptCredentials,
@@ -75,13 +79,194 @@ async function resolvePcloudDirectUrl(
   }
 }
 
+async function resolveKdriveDirectUrl(
+  driveId: string,
+  shareToken: string,
+  fileId?: string,
+): Promise<{ url: string; fileName?: string } | { error: string }> {
+  if (!/^\d{1,20}$/.test(driveId) || !/^[A-Za-z0-9-]{8,64}$/.test(shareToken)) {
+    return { error: 'Invalid Infomaniak kDrive share link format.' };
+  }
+  if (fileId && !/^\d{1,20}$/.test(fileId)) {
+    return { error: 'Invalid Infomaniak kDrive file ID.' };
+  }
+
+  const base = `https://kdrive.infomaniak.com/2/app/${encodeURIComponent(driveId)}/share/${encodeURIComponent(shareToken)}`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    let targetFileId = fileId;
+    let fileName: string | undefined;
+
+    if (!targetFileId) {
+      const metaRes = await fetch(`${base}/files`, { signal: controller.signal });
+      if (!metaRes.ok) {
+        return {
+          error:
+            metaRes.status === 401 || metaRes.status === 403
+              ? 'This kDrive share link requires a password or has expired. Remove the password or connect kDrive via WebDAV in My Server.'
+              : 'Could not reach this Infomaniak kDrive share link. Confirm the link is still active.',
+        };
+      }
+      const metaJson = (await metaRes.json()) as {
+        result?: string;
+        data?: { id?: number | string; type?: string; name?: string; extension_type?: string };
+      };
+      if (metaJson.result !== 'success' || !metaJson.data) {
+        return { error: 'Infomaniak kDrive did not return file details for this share link.' };
+      }
+      if (metaJson.data.type === 'dir') {
+        return {
+          error: 'This kDrive link points to a folder. Paste a share link to a single video file instead.',
+        };
+      }
+      if (metaJson.data.id === undefined || metaJson.data.id === null) {
+        return { error: 'Unable to determine the kDrive video file ID from this link.' };
+      }
+      const candidateId = String(metaJson.data.id);
+      if (!/^\d{1,20}$/.test(candidateId)) {
+        return { error: 'Unexpected kDrive file identifier returned.' };
+      }
+      targetFileId = candidateId;
+      fileName = metaJson.data.name;
+    }
+
+    const downloadEndpoint = `${base}/files/${encodeURIComponent(targetFileId)}/download`;
+    let dlRes = await fetch(downloadEndpoint, {
+      method: 'HEAD',
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    if (dlRes.status === 405) {
+      dlRes = await fetch(downloadEndpoint, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+      dlRes.body?.cancel().catch(() => {});
+    }
+
+    const location = dlRes.headers.get('location');
+    if (dlRes.status >= 300 && dlRes.status < 400 && location) {
+      if (!isSafeMediaUrl(location)) {
+        return { error: 'kDrive returned an unsupported download URL.' };
+      }
+      const locHost = new URL(location).hostname.toLowerCase();
+      if (
+        !locHost.endsWith('.infomaniakusercontent.com') &&
+        locHost !== 'infomaniakusercontent.com' &&
+        !locHost.endsWith('.infomaniak.com') &&
+        locHost !== 'infomaniak.com'
+      ) {
+        return { error: 'kDrive returned an unexpected stream host.' };
+      }
+      return { url: location, fileName };
+    }
+
+    return {
+      error:
+        'Could not obtain a direct video stream from Infomaniak kDrive. Verify the link allows downloads, is not password-protected, or connect kDrive via WebDAV in My Server.',
+    };
+  } catch {
+    return { error: 'Timed out while resolving the Infomaniak kDrive share link.' };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function resolveStreamThumbnail(rawUrl: string): Promise<{ thumbnailUrl: string | null; suggestedTitle?: string }> {
+  const parsed = parseCloudStreamLink(rawUrl);
+  if (!parsed.valid) return { thumbnailUrl: null };
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
+
+  try {
+    if (parsed.provider === 'youtube' && parsed.fileId) {
+      const maxRes = `https://i.ytimg.com/vi/${encodeURIComponent(parsed.fileId)}/maxresdefault.jpg`;
+      try {
+        const head = await fetch(maxRes, { method: 'HEAD', signal: controller.signal });
+        if (head.ok) {
+          return { thumbnailUrl: maxRes };
+        }
+      } catch {
+        // Fallback to hqdefault below
+      }
+      return {
+        thumbnailUrl:
+          parsed.thumbnailUrl ?? `https://i.ytimg.com/vi/${encodeURIComponent(parsed.fileId)}/hqdefault.jpg`,
+      };
+    }
+
+    if (parsed.provider === 'vimeo' && parsed.fileId) {
+      const oembedUrl = `https://vimeo.com/api/oembed.json?url=${encodeURIComponent(`https://vimeo.com/${parsed.fileId}`)}`;
+      const res = await fetch(oembedUrl, { signal: controller.signal });
+      if (res.ok) {
+        const data = (await res.json()) as { thumbnail_url?: string; title?: string };
+        const thumb = data.thumbnail_url && isSafeMediaUrl(data.thumbnail_url) ? data.thumbnail_url : null;
+        return { thumbnailUrl: thumb, suggestedTitle: data.title };
+      }
+      return { thumbnailUrl: null };
+    }
+
+    if (parsed.provider === 'kdrive' && parsed.kdriveDriveId && parsed.kdriveShareToken) {
+      let targetFileId = parsed.fileId;
+      let suggestedTitle: string | undefined;
+      const base = `https://kdrive.infomaniak.com/2/app/${encodeURIComponent(parsed.kdriveDriveId)}/share/${encodeURIComponent(parsed.kdriveShareToken)}`;
+      if (!targetFileId) {
+        const metaRes = await fetch(`${base}/files`, { signal: controller.signal });
+        if (metaRes.ok) {
+          const metaJson = (await metaRes.json()) as {
+            result?: string;
+            data?: { id?: number | string; type?: string; name?: string; has_thumbnail?: boolean };
+          };
+          if (metaJson.result === 'success' && metaJson.data && metaJson.data.type !== 'dir') {
+            if (metaJson.data.id !== undefined && metaJson.data.id !== null) {
+              const candidateId = String(metaJson.data.id);
+              if (/^\d{1,20}$/.test(candidateId)) targetFileId = candidateId;
+            }
+            if (metaJson.data.name) {
+              suggestedTitle = metaJson.data.name.replace(/\.[^.]+$/, '');
+            }
+            if (metaJson.data.has_thumbnail === false) {
+              return { thumbnailUrl: null, suggestedTitle };
+            }
+          }
+        }
+      }
+      if (targetFileId) {
+        return {
+          thumbnailUrl: `${base}/files/${encodeURIComponent(targetFileId)}/thumbnail`,
+          suggestedTitle,
+        };
+      }
+      return { thumbnailUrl: null, suggestedTitle };
+    }
+
+    if (parsed.thumbnailUrl && isSafeMediaUrl(parsed.thumbnailUrl)) {
+      return { thumbnailUrl: parsed.thumbnailUrl };
+    }
+
+    return { thumbnailUrl: null };
+  } catch {
+    return {
+      thumbnailUrl: parsed.thumbnailUrl && isSafeMediaUrl(parsed.thumbnailUrl) ? parsed.thumbnailUrl : null,
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 const PORT = Number(process.env['PORT'] || 3000);
 const UPLOAD_DIR = path.resolve(process.cwd(), 'uploads');
 const POSTER_DIR = path.resolve(UPLOAD_DIR, 'posters');
+const SUBTITLE_DIR = path.resolve(UPLOAD_DIR, 'subtitles');
 const isProd = process.env['NODE_ENV'] === 'production';
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 fs.mkdirSync(POSTER_DIR, { recursive: true });
+fs.mkdirSync(SUBTITLE_DIR, { recursive: true });
 
 const app = express();
 app.set('trust proxy', 1);
@@ -170,6 +355,46 @@ const uploadPoster = multer({
   },
 });
 
+const uploadSubtitle = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!ALLOWED_SUBTITLE_EXTENSIONS.has(ext)) {
+      cb(new Error('Unsupported subtitle format. Please upload a .vtt or .srt file.'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+const SUBTITLE_LANG_LABELS: Record<string, string> = {
+  en: 'English',
+  fr: 'Français',
+  es: 'Español',
+};
+
+function srtToVtt(raw: string): string {
+  const normalized = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  if (normalized.startsWith('WEBVTT')) {
+    return `${normalized}\n`;
+  }
+  const converted = normalized.replace(
+    /(\d{2}:\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}),(\d{3})/g,
+    '$1.$2 --> $3.$4',
+  );
+  return `WEBVTT\n\n${converted}\n`;
+}
+
+function removeLocalSubtitleFile(trackRef?: string | null) {
+  if (!trackRef || !trackRef.startsWith('/api/subtitles/')) return;
+  const filename = trackRef.slice('/api/subtitles/'.length);
+  const safePath = resolveSafeUploadPath(SUBTITLE_DIR, filename);
+  if (safePath && fs.existsSync(safePath)) {
+    fs.unlinkSync(safePath);
+  }
+}
+
 function saveDataUrlPoster(dataUrl?: string | null): string | null {
   if (!dataUrl || typeof dataUrl !== 'string') return null;
   const match = dataUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
@@ -240,6 +465,7 @@ const episodeSchema = z.object({
   overview: z.string().max(1500).optional(),
   runtimeMinutes: z.number().int().min(1).max(600).nullable().optional(),
   streamUrl: z.string().max(1500).nullable().optional(),
+  stillUrl: z.string().max(1000).nullable().optional(),
   resolution: z.string().max(24).nullable().optional(),
 });
 
@@ -345,6 +571,25 @@ app.get('/api/library', requireAuth, async (req: AuthRequest, res: Response) => 
   }
 });
 
+// Resolve cloud/stream link metadata & preview image
+app.post('/api/links/preview', requireAuth, async (req: AuthRequest, res: Response) => {
+  const url = String((req.body as { url?: string })?.url ?? '').trim();
+  const parsed = parseCloudStreamLink(url);
+  if (!parsed.valid) {
+    res.status(400).json({ error: parsed.error || 'Enter a valid stream link.' });
+    return;
+  }
+  const resolved = await resolveStreamThumbnail(url);
+  res.json({
+    provider: parsed.provider,
+    providerLabel: parsed.providerLabel,
+    renderMode: parsed.renderMode,
+    hint: parsed.hint,
+    thumbnailUrl: resolved.thumbnailUrl,
+    suggestedTitle: resolved.suggestedTitle ?? null,
+  });
+});
+
 // Media CRUD
 app.post('/api/media', requireAuth, async (req: AuthRequest, res: Response) => {
   const parsed = createMediaSchema.safeParse(req.body);
@@ -353,6 +598,11 @@ app.post('/api/media', requireAuth, async (req: AuthRequest, res: Response) => {
     return;
   }
   const d = parsed.data;
+  const cleanedGenres = (d.genres ?? []).map((g) => g.trim()).filter(Boolean);
+  if (cleanedGenres.length === 0) {
+    res.status(400).json({ error: 'Please select or enter at least one genre.' });
+    return;
+  }
   if (d.streamUrl && !isSafeMediaUrl(d.streamUrl)) {
     res.status(400).json({ error: 'Stream URL must use HTTPS or HTTP.' });
     return;
@@ -362,6 +612,11 @@ app.post('/api/media', requireAuth, async (req: AuthRequest, res: Response) => {
     return;
   }
   try {
+    let resolvedPosterUrl = d.posterUrl ?? null;
+    if (!resolvedPosterUrl && d.streamUrl) {
+      const thumb = await resolveStreamThumbnail(d.streamUrl);
+      resolvedPosterUrl = thumb.thumbnailUrl;
+    }
     const item = await createMediaItemRecord({
       userId: req.dbUser!.id,
       mediaType: d.mediaType,
@@ -371,10 +626,10 @@ app.post('/api/media', requireAuth, async (req: AuthRequest, res: Response) => {
       runtimeMinutes: d.runtimeMinutes ?? null,
       rating: d.rating ?? null,
       contentRating: d.contentRating ?? null,
-      genres: d.genres ?? [],
+      genres: cleanedGenres,
       language: d.language,
-      posterUrl: d.posterUrl ?? null,
-      backdropUrl: d.backdropUrl ?? d.posterUrl ?? null,
+      posterUrl: resolvedPosterUrl,
+      backdropUrl: d.backdropUrl ?? resolvedPosterUrl ?? null,
       resolution: d.resolution ?? null,
       videoCodec: d.videoCodec ?? null,
       containerFormat: d.containerFormat ?? null,
@@ -407,6 +662,10 @@ app.patch('/api/media/:id', requireAuth, async (req: AuthRequest, res: Response)
     return;
   }
   const d = parsed.data;
+  if (d.genres !== undefined && d.genres.map((g) => g.trim()).filter(Boolean).length === 0) {
+    res.status(400).json({ error: 'Please include at least one genre.' });
+    return;
+  }
   if (d.streamUrl && !isSafeMediaUrl(d.streamUrl)) {
     res.status(400).json({ error: 'Stream URL must use HTTPS or HTTP.' });
     return;
@@ -421,6 +680,9 @@ app.patch('/api/media/:id', requireAuth, async (req: AuthRequest, res: Response)
     delete updates['streamUrl'];
     if (d.streamUrl !== undefined) {
       updates['storageKey'] = d.streamUrl ? `url:${d.streamUrl}` : null;
+    }
+    if (d.posterUrl !== undefined && d.backdropUrl === undefined) {
+      updates['backdropUrl'] = d.posterUrl;
     }
     const updated = await updateMediaItemRecord(
       req.dbUser!.id,
@@ -486,9 +748,19 @@ app.post('/api/media/:id/episodes', requireAuth, async (req: AuthRequest, res: R
     res.status(400).json({ error: 'Episode stream URL must use HTTPS or HTTP.' });
     return;
   }
+  if (d.stillUrl && !isSafeMediaUrl(d.stillUrl)) {
+    res.status(400).json({ error: 'Episode preview image URL must be valid.' });
+    return;
+  }
   try {
+    let resolvedStillUrl = d.stillUrl ?? null;
+    if (!resolvedStillUrl && d.streamUrl) {
+      const thumb = await resolveStreamThumbnail(d.streamUrl);
+      resolvedStillUrl = thumb.thumbnailUrl;
+    }
     const created = await createSeasonAndEpisode({
       userId: req.dbUser!.id,
+      isAdmin: req.dbUser!.role === 'admin',
       seriesId,
       seasonNumber: d.seasonNumber,
       seasonTitle: d.seasonTitle,
@@ -497,6 +769,7 @@ app.post('/api/media/:id/episodes', requireAuth, async (req: AuthRequest, res: R
       overview: d.overview,
       runtimeMinutes: d.runtimeMinutes ?? null,
       resolution: d.resolution ?? null,
+      stillUrl: resolvedStillUrl,
       storageKey: d.streamUrl ? `url:${d.streamUrl}` : null,
     });
     if (!created) {
@@ -506,6 +779,37 @@ app.post('/api/media/:id/episodes', requireAuth, async (req: AuthRequest, res: R
     res.status(201).json(created);
   } catch {
     res.status(500).json({ error: 'Failed to add episode.' });
+  }
+});
+
+app.delete('/api/media/:id/episodes/:episodeId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const seriesId = req.params['id'] ?? '';
+  const episodeId = req.params['episodeId'] ?? '';
+  if (!z.string().uuid().safeParse(seriesId).success || !z.string().uuid().safeParse(episodeId).success) {
+    res.status(400).json({ error: 'Invalid series or episode ID.' });
+    return;
+  }
+  try {
+    const deleted = await deleteEpisodeRecord(
+      req.dbUser!.id,
+      seriesId,
+      episodeId,
+      req.dbUser!.role === 'admin',
+    );
+    if (!deleted) {
+      res.status(404).json({ error: 'Episode not found.' });
+      return;
+    }
+    if (deleted.storageKey && deleted.storageKey.startsWith('local:')) {
+      const filename = deleted.storageKey.slice('local:'.length);
+      const safePath = resolveSafeUploadPath(UPLOAD_DIR, filename);
+      if (safePath && fs.existsSync(safePath)) {
+        fs.unlinkSync(safePath);
+      }
+    }
+    res.json({ deleted: true });
+  } catch {
+    res.status(500).json({ error: 'Failed to delete episode.' });
   }
 });
 
@@ -523,6 +827,159 @@ app.post(
     res.status(201).json({ posterUrl: `/api/posters/${req.file.filename}` });
   },
 );
+
+// Serve safely confined subtitle WebVTT files
+app.get('/api/subtitles/:filename', (req: Request, res: Response) => {
+  const filename = req.params['filename'] ?? '';
+  const safePath = resolveSafeUploadPath(SUBTITLE_DIR, filename);
+  if (!safePath || !fs.existsSync(safePath)) {
+    res.status(404).json({ error: 'Subtitle track not found.' });
+    return;
+  }
+  res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.sendFile(safePath);
+});
+
+// Add or replace a subtitle track (file upload .vtt/.srt OR external URL)
+app.post(
+  '/api/media/:id/subtitles',
+  requireAuth,
+  uploadLimiter,
+  (req: AuthRequest, res: Response, next) => {
+    if (req.is('multipart/form-data')) {
+      uploadSubtitle.single('subtitle')(req, res, (err: unknown) => {
+        if (err) {
+          const message = err instanceof Error ? err.message : 'Invalid subtitle file.';
+          res.status(400).json({ error: message });
+          return;
+        }
+        next();
+      });
+      return;
+    }
+    next();
+  },
+  async (req: AuthRequest, res: Response) => {
+    const itemId = req.params['id'] ?? '';
+    if (!z.string().uuid().safeParse(itemId).success) {
+      res.status(400).json({ error: 'Invalid media ID.' });
+      return;
+    }
+    try {
+      const owned = await getOwnedMediaItem(req.dbUser!.id, itemId, req.dbUser!.role === 'admin');
+      if (!owned) {
+        res.status(404).json({ error: 'Media item not found.' });
+        return;
+      }
+
+      const body = req.body as Record<string, string | boolean | undefined>;
+      const rawLang = String(body['language'] ?? '').trim().toLowerCase();
+      if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,4})?$/.test(rawLang)) {
+        res.status(400).json({ error: 'Choose a valid subtitle language (e.g., English, French, or Spanish).' });
+        return;
+      }
+
+      const labelInput = String(body['label'] ?? '').trim().slice(0, 60);
+      const label = labelInput || SUBTITLE_LANG_LABELS[rawLang] || rawLang.toUpperCase();
+      const rawEpisodeId = body['episodeId'] ? String(body['episodeId']).trim() : null;
+      if (rawEpisodeId && !z.string().uuid().safeParse(rawEpisodeId).success) {
+        res.status(400).json({ error: 'Invalid episode ID.' });
+        return;
+      }
+      if (rawEpisodeId) {
+        const ownedEp = await getOwnedEpisode(req.dbUser!.id, rawEpisodeId, req.dbUser!.role === 'admin');
+        if (!ownedEp || ownedEp.seriesId !== itemId) {
+          res.status(404).json({ error: 'Episode not found for this series.' });
+          return;
+        }
+      }
+      const isDefault = body['isDefault'] === true || body['isDefault'] === 'true';
+
+      let trackRef = '';
+      let format = 'vtt';
+
+      if (req.file) {
+        const ext = path.extname(req.file.originalname).toLowerCase();
+        const text = req.file.buffer.toString('utf8');
+        if (!text.trim()) {
+          res.status(400).json({ error: 'Uploaded subtitle file is empty.' });
+          return;
+        }
+        const vttContent = srtToVtt(text);
+        const filename = `${crypto.randomUUID()}.vtt`;
+        const target = path.resolve(SUBTITLE_DIR, filename);
+        if (!target.startsWith(SUBTITLE_DIR + path.sep)) {
+          res.status(400).json({ error: 'Invalid subtitle destination.' });
+          return;
+        }
+        fs.writeFileSync(target, vttContent, 'utf8');
+        trackRef = `/api/subtitles/${filename}`;
+        format = ext === '.srt' ? 'srt→vtt' : 'vtt';
+      } else {
+        const subtitleUrl = String(body['subtitleUrl'] ?? '').trim();
+        if (!subtitleUrl || !isSafeMediaUrl(subtitleUrl)) {
+          res.status(400).json({ error: 'Upload a .vtt / .srt subtitle file or enter a valid HTTPS subtitle URL.' });
+          return;
+        }
+        trackRef = subtitleUrl;
+        format = subtitleUrl.toLowerCase().includes('.srt') ? 'srt' : 'vtt';
+      }
+
+      const { track, previousRef } = await upsertSubtitleTrackRecord({
+        mediaItemId: itemId,
+        episodeId: rawEpisodeId,
+        language: rawLang,
+        label,
+        format,
+        trackRef,
+        isDefault,
+      });
+
+      if (previousRef && previousRef !== trackRef) {
+        removeLocalSubtitleFile(previousRef);
+      }
+
+      await logAudit({
+        actorUserId: req.dbUser!.id,
+        action: 'subtitle.upsert',
+        targetType: 'media_item',
+        targetId: itemId,
+        details: { language: rawLang, label, format, episodeId: rawEpisodeId },
+      });
+
+      res.status(201).json({ track });
+    } catch {
+      res.status(500).json({ error: 'Failed to save subtitle track.' });
+    }
+  },
+);
+
+// Delete a subtitle track
+app.delete('/api/media/:id/subtitles/:trackId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const itemId = req.params['id'] ?? '';
+  const trackId = req.params['trackId'] ?? '';
+  if (!z.string().uuid().safeParse(itemId).success || !z.string().uuid().safeParse(trackId).success) {
+    res.status(400).json({ error: 'Invalid media or subtitle ID.' });
+    return;
+  }
+  try {
+    const owned = await getOwnedMediaItem(req.dbUser!.id, itemId, req.dbUser!.role === 'admin');
+    if (!owned) {
+      res.status(404).json({ error: 'Media item not found.' });
+      return;
+    }
+    const deleted = await deleteSubtitleTrackRecord(itemId, trackId);
+    if (!deleted) {
+      res.status(404).json({ error: 'Subtitle track not found.' });
+      return;
+    }
+    removeLocalSubtitleFile(deleted.trackRef);
+    res.json({ deleted: true });
+  } catch {
+    res.status(500).json({ error: 'Failed to remove subtitle track.' });
+  }
+});
 
 // Upload video file with metadata and optional generated thumbnail frame
 app.post(
@@ -563,7 +1020,52 @@ app.post(
         : [];
       const attachToItemId = body['attachToItemId'];
       const attachToEpisodeId = body['attachToEpisodeId'];
-      const savedPoster = saveDataUrlPoster(body['thumbnailDataUrl']);
+      const parentSeriesId = body['parentSeriesId'];
+      const customPosterUrl = body['posterUrl'] && isSafeMediaUrl(body['posterUrl']) ? body['posterUrl'] : null;
+      const savedPoster = customPosterUrl ?? saveDataUrlPoster(body['thumbnailDataUrl']);
+
+      if (parentSeriesId && z.string().uuid().safeParse(parentSeriesId).success) {
+        const seasonNumber = Math.max(1, Number.parseInt(body['seasonNumber'] || '1', 10) || 1);
+        const episodeNumber = Math.max(1, Number.parseInt(body['episodeNumber'] || '1', 10) || 1);
+        const created = await createSeasonAndEpisode({
+          userId: req.dbUser!.id,
+          isAdmin: req.dbUser!.role === 'admin',
+          seriesId: parentSeriesId,
+          seasonNumber,
+          episodeNumber,
+          episodeTitle: title,
+          overview,
+          runtimeMinutes: Number.isFinite(runtimeMinutes) && runtimeMinutes ? runtimeMinutes : null,
+          resolution,
+          stillUrl: savedPoster,
+          storageKey: `local:${req.file.filename}`,
+          containerFormat: ext,
+          fileSizeBytes: req.file.size,
+        });
+        if (!created) {
+          res.status(404).json({ error: 'Parent TV Show or Personal series not found.' });
+          return;
+        }
+        const job = await createUploadJobRecord({
+          userId: req.dbUser!.id,
+          mediaItemId: parentSeriesId,
+          filename: req.file.originalname,
+          containerFormat: ext,
+          mimeType: req.file.mimetype || getMimeFromExt(req.file.filename),
+          fileSizeBytes: req.file.size,
+          bytesUploaded: req.file.size,
+          status: 'ready',
+        });
+        await logAudit({
+          actorUserId: req.dbUser!.id,
+          action: 'upload.episode',
+          targetType: 'media_item',
+          targetId: parentSeriesId,
+          details: { filename: req.file.originalname, seasonNumber, episodeNumber },
+        });
+        res.status(201).json({ episode: created.episode, job });
+        return;
+      }
 
       if (attachToEpisodeId && z.string().uuid().safeParse(attachToEpisodeId).success) {
         const ownedEp = await getOwnedEpisode(req.dbUser!.id, attachToEpisodeId, req.dbUser!.role === 'admin');
@@ -579,7 +1081,7 @@ app.post(
             fileSizeBytes: req.file.size,
             resolution: resolution ?? ownedEp.resolution,
             runtimeMinutes: Number.isFinite(runtimeMinutes) && runtimeMinutes ? runtimeMinutes : ownedEp.runtimeMinutes,
-            stillUrl: savedPoster ?? ownedEp.stillUrl,
+            stillUrl: customPosterUrl ?? ownedEp.stillUrl ?? savedPoster,
           })
           .where(eq(episodes.id, ownedEp.id));
 
@@ -612,8 +1114,8 @@ app.post(
             resolution: resolution ?? ownedItem.resolution,
             runtimeMinutes:
               Number.isFinite(runtimeMinutes) && runtimeMinutes ? runtimeMinutes : ownedItem.runtimeMinutes,
-            posterUrl: ownedItem.posterUrl ?? savedPoster,
-            backdropUrl: ownedItem.backdropUrl ?? savedPoster,
+            posterUrl: customPosterUrl ?? ownedItem.posterUrl ?? savedPoster,
+            backdropUrl: customPosterUrl ?? ownedItem.backdropUrl ?? savedPoster,
             updatedAt: new Date(),
           })
           .where(eq(mediaItems.id, ownedItem.id))
@@ -637,6 +1139,12 @@ app.post(
           details: { filename: req.file.originalname, sizeBytes: req.file.size },
         });
         res.status(201).json({ item: updated, job });
+        return;
+      }
+
+      if (genres.length === 0) {
+        if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+        res.status(400).json({ error: 'Please select or enter at least one genre.' });
         return;
       }
 
@@ -856,6 +1364,26 @@ app.post('/api/media/:id/stream-token', requireAuth, async (req: AuthRequest, re
           resolvedMode = 'embed';
           hint = 'Direct pCloud link could not be fetched; opening pCloud viewer instead.';
         }
+      }
+
+      if (
+        parsed.provider === 'kdrive' &&
+        parsed.needsServerResolve &&
+        parsed.kdriveDriveId &&
+        parsed.kdriveShareToken
+      ) {
+        const kdriveResult = await resolveKdriveDirectUrl(
+          parsed.kdriveDriveId,
+          parsed.kdriveShareToken,
+          parsed.fileId,
+        );
+        if ('error' in kdriveResult) {
+          res.status(400).json({ error: kdriveResult.error });
+          return;
+        }
+        resolvedUrl = kdriveResult.url;
+        resolvedMode = 'direct';
+        hint = 'Streaming directly from Infomaniak kDrive with seeking and resume support.';
       }
 
       await logStreamSession({

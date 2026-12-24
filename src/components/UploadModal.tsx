@@ -1,5 +1,14 @@
-import React, { useRef, useState } from 'react';
-import { CheckCircle2, AlertCircle, Film, Link as LinkIcon, Loader2, Upload, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Film,
+  Image as ImageIcon,
+  Link as LinkIcon,
+  Loader2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { getAuthToken, authFetch } from '../lib/firebase.ts';
 import { parseCloudStreamLink, SUPPORTED_CLOUD_PROVIDERS } from '../lib/cloud-links.ts';
 import type { EpisodeDTO, MediaItemDTO, MediaType } from '../types/media.ts';
@@ -9,9 +18,25 @@ interface UploadModalProps {
   open: boolean;
   attachItem?: MediaItemDTO | null;
   attachEpisode?: EpisodeDTO | null;
+  parentCandidates?: MediaItemDTO[];
   onClose: () => void;
   onUploaded: () => Promise<void>;
 }
+
+const GENRE_PRESETS = [
+  'Action',
+  'Adventure',
+  'Animation',
+  'Comedy',
+  'Documentary',
+  'Drama',
+  'Fantasy',
+  'Horror',
+  'Sci-Fi',
+  'Thriller',
+  'Family',
+  'Personal',
+];
 
 function detectResolution(width: number, height: number): string {
   if (width >= 3800 || height >= 2000) return '4K';
@@ -20,26 +45,210 @@ function detectResolution(width: number, height: number): string {
   return height > 0 ? `${height}p` : 'SD';
 }
 
-export function UploadModal({ open, attachItem, attachEpisode, onClose, onUploaded }: UploadModalProps) {
+function parseGenreList(selected: string[], customText: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [...selected, ...customText.split(',')]) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function UploadModal({
+  open,
+  attachItem,
+  attachEpisode,
+  parentCandidates = [],
+  onClose,
+  onUploaded,
+}: UploadModalProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const posterInputRef = useRef<HTMLInputElement>(null);
+
   const [tab, setTab] = useState<'file' | 'url'>('file');
   const [dragging, setDragging] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [thumbnailDataUrl, setThumbnailDataUrl] = useState<string | null>(null);
+
+  // Custom preview image uploaded by the user
+  const [customPosterUrl, setCustomPosterUrl] = useState<string | null>(null);
+  const [uploadingPoster, setUploadingPoster] = useState(false);
+
+  // Auto-fetched preview image from YouTube / Vimeo / kDrive / Google Drive
+  const [linkPreviewUrl, setLinkPreviewUrl] = useState<string | null>(null);
+  const [fetchingPreview, setFetchingPreview] = useState(false);
+
+  // Core metadata
   const [title, setTitle] = useState('');
   const [mediaType, setMediaType] = useState<MediaType>('movie');
   const [overview, setOverview] = useState('');
   const [releaseYear, setReleaseYear] = useState(String(new Date().getFullYear()));
   const [runtimeMinutes, setRuntimeMinutes] = useState('');
-  const [genres, setGenres] = useState('');
+  const [selectedGenres, setSelectedGenres] = useState<string[]>([]);
+  const [customGenres, setCustomGenres] = useState('');
   const [resolution, setResolution] = useState('');
   const [containerFormat, setContainerFormat] = useState('');
   const [streamUrl, setStreamUrl] = useState('');
+
+  // Parent / Child episode mode for TV Shows & Personal videos
+  const [hierarchyMode, setHierarchyMode] = useState<'parent' | 'episode'>('parent');
+  const [parentSeriesId, setParentSeriesId] = useState('');
+  const [seasonNumber, setSeasonNumber] = useState('1');
+  const [episodeNumber, setEpisodeNumber] = useState('1');
+
   const [progress, setProgress] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const matchingParents = useMemo(
+    () =>
+      parentCandidates.filter((p) =>
+        mediaType === 'personal' ? p.mediaType === 'personal' : p.mediaType === 'series',
+      ),
+    [parentCandidates, mediaType],
+  );
+
+  // Default selected parent when switching into episode mode
+  useEffect(() => {
+    if (hierarchyMode !== 'episode') return;
+    if (!matchingParents.some((p) => p.id === parentSeriesId)) {
+      const first = matchingParents[0];
+      setParentSeriesId(first ? first.id : '');
+    }
+  }, [hierarchyMode, matchingParents, parentSeriesId]);
+
+  // Suggest next episode number automatically for the chosen parent
+  useEffect(() => {
+    if (hierarchyMode !== 'episode' || !parentSeriesId) return;
+    const parent = matchingParents.find((p) => p.id === parentSeriesId);
+    if (!parent?.seasons) return;
+    const sNum = Math.max(1, Number.parseInt(seasonNumber, 10) || 1);
+    const season = parent.seasons.find((s) => s.seasonNumber === sNum);
+    const maxEp = (season?.episodes ?? []).reduce((m, e) => Math.max(m, e.episodeNumber), 0);
+    setEpisodeNumber(String(maxEp + 1));
+  }, [hierarchyMode, parentSeriesId, seasonNumber, matchingParents]);
+
+  // Reset state cleanly when modal opens
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    setFile(null);
+    setThumbnailDataUrl(null);
+    setCustomPosterUrl(null);
+    setLinkPreviewUrl(null);
+    setTitle('');
+    setOverview('');
+    setSelectedGenres([]);
+    setCustomGenres('');
+    setResolution('');
+    setContainerFormat('');
+    setStreamUrl('');
+    setHierarchyMode('parent');
+    setSeasonNumber('1');
+    setEpisodeNumber('1');
+    setProgress(0);
+    if (attachItem) {
+      setMediaType(attachItem.mediaType);
+    } else {
+      setMediaType('movie');
+    }
+  }, [open, attachItem]);
+
+  // Auto-resolve link preview thumbnail (YouTube, Vimeo, kDrive, Google Drive)
+  useEffect(() => {
+    if (!open || tab !== 'url') return;
+    const trimmed = streamUrl.trim();
+    if (!trimmed) {
+      setLinkPreviewUrl(null);
+      setFetchingPreview(false);
+      return;
+    }
+    const parsed = parseCloudStreamLink(trimmed);
+    if (!parsed.valid) {
+      setLinkPreviewUrl(null);
+      setFetchingPreview(false);
+      return;
+    }
+    // Immediate optimistic preview for deterministic providers (YouTube / Google Drive / kDrive w/ fileId)
+    if (parsed.thumbnailUrl) {
+      setLinkPreviewUrl(parsed.thumbnailUrl);
+    } else {
+      setLinkPreviewUrl(null);
+    }
+
+    const timer = window.setTimeout(async () => {
+      setFetchingPreview(true);
+      try {
+        const res = await authFetch('/api/links/preview', {
+          method: 'POST',
+          body: JSON.stringify({ url: trimmed }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          thumbnailUrl?: string | null;
+          suggestedTitle?: string | null;
+        };
+        if (data.thumbnailUrl) {
+          setLinkPreviewUrl(data.thumbnailUrl);
+        }
+        if (data.suggestedTitle && !attachItem) {
+          setTitle((cur) => (cur.trim() ? cur : data.suggestedTitle ?? ''));
+        }
+      } catch {
+        // Keep optimistic thumbnail if preview lookup fails
+      } finally {
+        setFetchingPreview(false);
+      }
+    }, 450);
+
+    return () => window.clearTimeout(timer);
+  }, [open, tab, streamUrl, attachItem]);
+
   if (!open) return null;
+
+  const isAddingChildEpisode =
+    !attachItem && !attachEpisode && (mediaType === 'series' || mediaType === 'personal') && hierarchyMode === 'episode';
+  const requiresGenres = !attachItem && !attachEpisode && !isAddingChildEpisode;
+  const resolvedGenres = parseGenreList(selectedGenres, customGenres);
+  const activePreviewImage =
+    customPosterUrl || (tab === 'url' ? linkPreviewUrl : thumbnailDataUrl) || null;
+
+  const toggleGenre = (genre: string) => {
+    setSelectedGenres((prev) =>
+      prev.includes(genre) ? prev.filter((g) => g !== genre) : [...prev, genre],
+    );
+    setError(null);
+  };
+
+  const handlePosterSelect = async (selected: File) => {
+    setError(null);
+    setUploadingPoster(true);
+    try {
+      const token = await getAuthToken();
+      if (!token) throw new Error('Please sign in to upload a preview image.');
+      const formData = new FormData();
+      formData.append('poster', selected);
+      const res = await fetch('/api/uploads/poster', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: formData,
+      });
+      const data = (await res.json()) as { posterUrl?: string; error?: string };
+      if (!res.ok || !data.posterUrl) {
+        throw new Error(data.error || 'Could not upload preview image.');
+      }
+      setCustomPosterUrl(data.posterUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Preview image upload failed.');
+    } finally {
+      setUploadingPoster(false);
+    }
+  };
 
   const inspectVideoFile = (selected: File) => {
     setError(null);
@@ -50,7 +259,6 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
       setTitle(selected.name.replace(/\.[^.]+$/, '').replace(/[._-]+/g, ' ').trim());
     }
 
-    // Attempt client-side duration, resolution & thumbnail frame extraction
     const objectUrl = URL.createObjectURL(selected);
     const video = document.createElement('video');
     video.preload = 'metadata';
@@ -92,6 +300,16 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
       setError('Please select or drop a video file first.');
       return;
     }
+    if (isAddingChildEpisode && !parentSeriesId) {
+      setError(
+        `Create a parent ${mediaType === 'personal' ? 'Personal' : 'TV Show'} title first before adding episodes.`,
+      );
+      return;
+    }
+    if (requiresGenres && resolvedGenres.length === 0) {
+      setError('Please select or enter at least one genre.');
+      return;
+    }
     setError(null);
     setUploading(true);
     setProgress(0);
@@ -106,13 +324,21 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
       formData.append('overview', overview.trim());
       if (releaseYear) formData.append('releaseYear', releaseYear);
       if (runtimeMinutes) formData.append('runtimeMinutes', runtimeMinutes);
-      if (genres) formData.append('genres', genres);
+      if (resolvedGenres.length > 0) formData.append('genres', resolvedGenres.join(','));
       if (resolution) formData.append('resolution', resolution);
-      if (thumbnailDataUrl) formData.append('thumbnailDataUrl', thumbnailDataUrl);
+      if (customPosterUrl) {
+        formData.append('posterUrl', customPosterUrl);
+      } else if (thumbnailDataUrl) {
+        formData.append('thumbnailDataUrl', thumbnailDataUrl);
+      }
       if (attachEpisode) {
         formData.append('attachToEpisodeId', attachEpisode.id);
       } else if (attachItem) {
         formData.append('attachToItemId', attachItem.id);
+      } else if (isAddingChildEpisode) {
+        formData.append('parentSeriesId', parentSeriesId);
+        formData.append('seasonNumber', seasonNumber || '1');
+        formData.append('episodeNumber', episodeNumber || '1');
       }
 
       await new Promise<void>((resolve, reject) => {
@@ -141,11 +367,6 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
       });
 
       await onUploaded();
-      setFile(null);
-      setThumbnailDataUrl(null);
-      setTitle('');
-      setOverview('');
-      setProgress(0);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Upload failed.');
@@ -161,9 +382,22 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
       setError(detected.error || 'Enter a valid cloud share link or direct stream URL.');
       return;
     }
+    if (isAddingChildEpisode && !parentSeriesId) {
+      setError(
+        `Create a parent ${mediaType === 'personal' ? 'Personal' : 'TV Show'} title first before adding episodes.`,
+      );
+      return;
+    }
+    if (requiresGenres && resolvedGenres.length === 0) {
+      setError('Please select or enter at least one genre.');
+      return;
+    }
+
     setError(null);
     setUploading(true);
     try {
+      const chosenPoster = customPosterUrl || linkPreviewUrl || detected.thumbnailUrl || null;
+
       if (attachItem && !attachEpisode) {
         const res = await authFetch(`/api/media/${attachItem.id}`, {
           method: 'PATCH',
@@ -171,11 +405,30 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
             streamUrl: detected.originalUrl,
             containerFormat: detected.provider === 'direct' ? attachItem.containerFormat : detected.provider,
             resolution: resolution || attachItem.resolution,
+            posterUrl: customPosterUrl || attachItem.posterUrl || chosenPoster,
           }),
         });
         if (!res.ok) {
           const d = (await res.json()) as { error?: string };
           throw new Error(d.error || 'Failed to attach stream URL.');
+        }
+      } else if (isAddingChildEpisode) {
+        const res = await authFetch(`/api/media/${parentSeriesId}/episodes`, {
+          method: 'POST',
+          body: JSON.stringify({
+            seasonNumber: Math.max(1, Number.parseInt(seasonNumber, 10) || 1),
+            episodeNumber: Math.max(1, Number.parseInt(episodeNumber, 10) || 1),
+            episodeTitle: title.trim() || 'Untitled Episode',
+            overview: overview.trim(),
+            runtimeMinutes: runtimeMinutes ? Number.parseInt(runtimeMinutes, 10) : null,
+            resolution: resolution || null,
+            streamUrl: detected.originalUrl,
+            stillUrl: chosenPoster,
+          }),
+        });
+        if (!res.ok) {
+          const d = (await res.json()) as { error?: string };
+          throw new Error(d.error || 'Failed to add episode.');
         }
       } else {
         const res = await authFetch('/api/media', {
@@ -186,11 +439,10 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
             overview: overview.trim(),
             releaseYear: releaseYear ? Number.parseInt(releaseYear, 10) : null,
             runtimeMinutes: runtimeMinutes ? Number.parseInt(runtimeMinutes, 10) : null,
-            genres: genres
-              .split(',')
-              .map((g) => g.trim())
-              .filter(Boolean),
+            genres: resolvedGenres,
             resolution: resolution || null,
+            posterUrl: chosenPoster,
+            backdropUrl: chosenPoster,
             containerFormat:
               detected.provider === 'hls'
                 ? 'hls'
@@ -208,15 +460,215 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
         }
       }
       await onUploaded();
-      setStreamUrl('');
-      setTitle('');
-      setOverview('');
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save stream.');
     } finally {
       setUploading(false);
     }
+  };
+
+  const renderPreviewImageSection = () => (
+    <div className="p-3.5 rounded-xl bg-[#18181C]/80 border border-white/10">
+      <div className="flex items-center justify-between gap-2 mb-2.5">
+        <span className="text-xs font-medium text-[#D4D4D8]">Preview Image</span>
+        <div className="flex items-center gap-2">
+          {customPosterUrl && (
+            <button
+              type="button"
+              onClick={() => setCustomPosterUrl(null)}
+              className="text-[11px] text-[#A1A1AA] hover:text-white cursor-pointer"
+            >
+              Use Auto
+            </button>
+          )}
+          <input
+            ref={posterInputRef}
+            type="file"
+            accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+            className="hidden"
+            onChange={(e) => {
+              const img = e.target.files?.[0];
+              if (img) void handlePosterSelect(img);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            disabled={uploadingPoster}
+            onClick={() => posterInputRef.current?.click()}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/18 text-[11px] font-medium text-white transition-colors cursor-pointer disabled:opacity-50"
+          >
+            {uploadingPoster ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : (
+              <ImageIcon className="w-3 h-3" />
+            )}
+            {customPosterUrl ? 'Replace Image' : 'Upload Preview Image'}
+          </button>
+        </div>
+      </div>
+
+      <div className="flex items-center gap-3.5">
+        <div className="w-32 aspect-video rounded-lg overflow-hidden bg-[#101014] border border-white/8 shrink-0 flex items-center justify-center relative">
+          {activePreviewImage ? (
+            <img
+              src={activePreviewImage}
+              alt="Preview thumbnail"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+              onError={(e) => {
+                (e.currentTarget as HTMLImageElement).style.display = 'none';
+              }}
+            />
+          ) : fetchingPreview ? (
+            <Loader2 className="w-4 h-4 text-[#71717A] animate-spin" />
+          ) : (
+            <ImageIcon className="w-5 h-5 text-[#52525B]" />
+          )}
+        </div>
+        <p className="text-[11px] text-[#A1A1AA] leading-relaxed">
+          {customPosterUrl
+            ? 'Using your custom uploaded preview image.'
+            : activePreviewImage
+              ? tab === 'url'
+                ? 'Automatically fetched from your video link. Upload an image above to override it.'
+                : 'Auto-extracted frame from your video file. Upload an image above to override it.'
+              : tab === 'url'
+                ? 'Preview images load automatically for YouTube, Vimeo, kDrive, and Google Drive links—or upload your own JPG, PNG, or WebP.'
+                : 'Upload a custom JPG, PNG, or WebP preview image (or drop a video file to auto-extract a frame).'}
+        </p>
+      </div>
+    </div>
+  );
+
+  const renderParentChildSelector = () => {
+    if (attachItem || attachEpisode || (mediaType !== 'series' && mediaType !== 'personal')) {
+      return null;
+    }
+    const kindLabel = mediaType === 'personal' ? 'Personal Series' : 'TV Show';
+    return (
+      <div className="space-y-3 p-3.5 rounded-xl bg-[#18181C]/70 border border-white/8">
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-xs font-medium text-[#D4D4D8]">Organization</span>
+          <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[#101014] border border-white/10">
+            <button
+              type="button"
+              onClick={() => setHierarchyMode('parent')}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors ${
+                hierarchyMode === 'parent'
+                  ? 'bg-white/14 text-white'
+                  : 'text-[#A1A1AA] hover:text-white'
+              }`}
+            >
+              New Parent {kindLabel}
+            </button>
+            <button
+              type="button"
+              onClick={() => setHierarchyMode('episode')}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors ${
+                hierarchyMode === 'episode'
+                  ? 'bg-white/14 text-white'
+                  : 'text-[#A1A1AA] hover:text-white'
+              }`}
+            >
+              Episode of Existing
+            </button>
+          </div>
+        </div>
+
+        {hierarchyMode === 'episode' && (
+          matchingParents.length === 0 ? (
+            <p className="text-[11px] text-[#FDA4AF]">
+              No parent {kindLabel} exists yet. Create a New Parent {kindLabel} first, then add episodes underneath it.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] text-[#A1A1AA] mb-1">Parent {kindLabel}</label>
+                <select
+                  value={parentSeriesId}
+                  onChange={(e) => setParentSeriesId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white focus:outline-none focus:border-[#E11D48]"
+                >
+                  {matchingParents.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#A1A1AA] mb-1">Season #</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={seasonNumber}
+                  onChange={(e) => setSeasonNumber(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono tabular-nums focus:outline-none focus:border-[#E11D48]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#A1A1AA] mb-1">Episode #</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={episodeNumber}
+                  onChange={(e) => setEpisodeNumber(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono tabular-nums focus:outline-none focus:border-[#E11D48]"
+                />
+              </div>
+            </div>
+          )
+        )}
+      </div>
+    );
+  };
+
+  const renderGenreField = () => {
+    if (!requiresGenres) return null;
+    return (
+      <div className="sm:col-span-2 space-y-2">
+        <div className="flex items-center justify-between">
+          <label className="block text-xs text-[#A1A1AA]">
+            Genres <span className="text-[#E11D48]">*</span>
+          </label>
+          <span className="text-[11px] text-[#71717A]">
+            {resolvedGenres.length > 0
+              ? `${resolvedGenres.length} selected`
+              : 'Required — pick at least one'}
+          </span>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {GENRE_PRESETS.map((genre) => {
+            const active = selectedGenres.includes(genre);
+            return (
+              <button
+                key={genre}
+                type="button"
+                onClick={() => toggleGenre(genre)}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer border ${
+                  active
+                    ? 'bg-[#E11D48] border-[#E11D48] text-white'
+                    : 'bg-[#18181C] border-white/10 text-[#D4D4D8] hover:border-white/25 hover:text-white'
+                }`}
+              >
+                {genre}
+              </button>
+            );
+          })}
+        </div>
+        <input
+          value={customGenres}
+          onChange={(e) => {
+            setCustomGenres(e.target.value);
+            setError(null);
+          }}
+          placeholder="Add custom genres (comma separated)"
+          className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-xs text-white focus:outline-none focus:border-[#E11D48]"
+        />
+      </div>
+    );
   };
 
   return (
@@ -226,7 +678,7 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
       aria-modal="true"
       aria-labelledby="upload-title"
     >
-      <div className="relative w-full max-w-xl rounded-2xl bg-[#121215] border border-white/10 p-6 sm:p-7 shadow-2xl my-auto">
+      <div className="relative w-full max-w-2xl rounded-2xl bg-[#121215] border border-white/10 p-6 sm:p-7 shadow-2xl my-auto max-h-[92vh] overflow-y-auto">
         <button
           type="button"
           onClick={onClose}
@@ -236,7 +688,7 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
           <X className="w-4 h-4" />
         </button>
 
-        <h2 id="upload-title" className="font-display text-xl font-bold text-white">
+        <h2 id="upload-title" className="font-display text-xl font-bold text-white pr-8">
           {attachEpisode
             ? `Attach Video · E${attachEpisode.episodeNumber}: ${attachEpisode.title}`
             : attachItem
@@ -244,7 +696,7 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
               : 'Add Media to Library'}
         </h2>
         <p className="text-xs text-[#A1A1AA] mt-1">
-          Upload video files or paste a share link from Google Drive, Dropbox, MEGA, pCloud, OneDrive, or any HTTPS/HLS stream.
+          Upload video files or paste a share link from YouTube, Vimeo, Google Drive, Dropbox, MEGA, pCloud, Infomaniak kDrive, or any HTTPS/HLS stream.
         </p>
 
         <div className="mt-5 flex items-center gap-1 p-1 rounded-lg bg-[#18181C] w-fit">
@@ -285,7 +737,7 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
                 if (dropped) inspectVideoFile(dropped);
               }}
               onClick={() => fileInputRef.current?.click()}
-              className={`border border-dashed rounded-xl p-6 text-center cursor-pointer transition-colors ${
+              className={`border border-dashed rounded-xl p-5 text-center cursor-pointer transition-colors ${
                 dragging
                   ? 'border-[#E11D48] bg-[#E11D48]/10'
                   : 'border-white/15 bg-[#18181C]/60 hover:border-white/30'
@@ -303,17 +755,17 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
               />
               {file ? (
                 <div className="flex items-center gap-4 text-left">
-                  {thumbnailDataUrl ? (
-                    <img
-                      src={thumbnailDataUrl}
-                      alt="Extracted frame preview"
-                      className="w-24 aspect-video rounded-lg object-cover shrink-0 bg-black"
-                    />
-                  ) : (
-                    <div className="w-24 aspect-video rounded-lg bg-[#101014] flex items-center justify-center shrink-0">
+                  <div className="w-20 aspect-video rounded-lg bg-[#101014] flex items-center justify-center shrink-0 overflow-hidden">
+                    {activePreviewImage ? (
+                      <img
+                        src={activePreviewImage}
+                        alt="Video preview"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
                       <Film className="w-5 h-5 text-[#71717A]" />
-                    </div>
-                  )}
+                    )}
+                  </div>
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-medium text-white truncate">{file.name}</p>
                     <p className="font-mono text-xs text-[#A1A1AA] mt-0.5 tabular-nums">
@@ -334,56 +786,63 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
               )}
             </div>
 
+            {renderPreviewImageSection()}
+
             {!attachItem && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs text-[#A1A1AA] mb-1">Title</label>
-                  <input
-                    required
-                    value={title}
-                    onChange={(e) => setTitle(e.target.value)}
-                    placeholder="Movie or video title"
-                    className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
-                  />
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-[#A1A1AA] mb-1">Category</label>
+                    <select
+                      value={mediaType}
+                      onChange={(e) => {
+                        const next = e.target.value as MediaType;
+                        setMediaType(next);
+                        if (next === 'movie') setHierarchyMode('parent');
+                      }}
+                      className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
+                    >
+                      <option value="movie">Movie</option>
+                      <option value="series">TV Show</option>
+                      <option value="personal">Personal Video</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[#A1A1AA] mb-1">Release year</label>
+                    <input
+                      type="number"
+                      value={releaseYear}
+                      onChange={(e) => setReleaseYear(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs text-[#A1A1AA] mb-1">Category</label>
-                  <select
-                    value={mediaType}
-                    onChange={(e) => setMediaType(e.target.value as MediaType)}
-                    className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
-                  >
-                    <option value="movie">Movie</option>
-                    <option value="series">TV Show</option>
-                    <option value="personal">Personal Video</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs text-[#A1A1AA] mb-1">Release year</label>
-                  <input
-                    type="number"
-                    value={releaseYear}
-                    onChange={(e) => setReleaseYear(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-[#E11D48]"
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="block text-xs text-[#A1A1AA] mb-1">Genres (comma separated)</label>
-                  <input
-                    value={genres}
-                    onChange={(e) => setGenres(e.target.value)}
-                    placeholder="Documentary, Travel, Sci-Fi"
-                    className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="block text-xs text-[#A1A1AA] mb-1">Description</label>
-                  <textarea
-                    rows={2}
-                    value={overview}
-                    onChange={(e) => setOverview(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
-                  />
+
+                {renderParentChildSelector()}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs text-[#A1A1AA] mb-1">
+                      {isAddingChildEpisode ? 'Episode Title' : 'Title'} <span className="text-[#E11D48]">*</span>
+                    </label>
+                    <input
+                      required
+                      value={title}
+                      onChange={(e) => setTitle(e.target.value)}
+                      placeholder={isAddingChildEpisode ? 'Episode title' : 'Movie, show, or personal series title'}
+                      className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
+                  {renderGenreField()}
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs text-[#A1A1AA] mb-1">Description</label>
+                    <textarea
+                      rows={2}
+                      value={overview}
+                      onChange={(e) => setOverview(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
                 </div>
               </div>
             )}
@@ -419,11 +878,11 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
               </button>
               <button
                 type="submit"
-                disabled={uploading || !file}
+                disabled={uploading || !file || uploadingPoster}
                 className="flex items-center gap-2 px-5 py-2 rounded-lg bg-[#E11D48] hover:bg-[#F43F5E] text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
               >
                 {uploading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                {uploading ? 'Uploading...' : 'Upload Video'}
+                {uploading ? 'Uploading...' : isAddingChildEpisode ? 'Upload Episode' : 'Upload Video'}
               </button>
             </div>
           </form>
@@ -440,7 +899,7 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
                   setStreamUrl(e.target.value);
                   setError(null);
                 }}
-                placeholder="https://drive.google.com/file/d/... or Dropbox / MEGA / pCloud / .m3u8"
+                placeholder="https://youtube.com/watch?v=... or Vimeo / Google Drive / Dropbox / MEGA / pCloud / kDrive"
                 className="w-full px-3 py-2.5 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white font-mono focus:outline-none focus:border-[#E11D48]"
               />
               {streamUrl.trim() ? (() => {
@@ -474,47 +933,63 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
               )}
             </div>
 
+            {renderPreviewImageSection()}
+
             {!attachItem && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs text-[#A1A1AA] mb-1">Title</label>
-                  <input
-                    required
-                    value={title}
-                    onChange={(e) => setTitle(e.target.value)}
-                    placeholder="Stream title"
-                    className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
-                  />
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-[#A1A1AA] mb-1">Category</label>
+                    <select
+                      value={mediaType}
+                      onChange={(e) => {
+                        const next = e.target.value as MediaType;
+                        setMediaType(next);
+                        if (next === 'movie') setHierarchyMode('parent');
+                      }}
+                      className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
+                    >
+                      <option value="movie">Movie</option>
+                      <option value="series">TV Show</option>
+                      <option value="personal">Personal Video</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[#A1A1AA] mb-1">Resolution</label>
+                    <input
+                      value={resolution}
+                      onChange={(e) => setResolution(e.target.value)}
+                      placeholder="4K HDR"
+                      className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs text-[#A1A1AA] mb-1">Category</label>
-                  <select
-                    value={mediaType}
-                    onChange={(e) => setMediaType(e.target.value as MediaType)}
-                    className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
-                  >
-                    <option value="movie">Movie</option>
-                    <option value="series">TV Show</option>
-                    <option value="personal">Personal Video</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs text-[#A1A1AA] mb-1">Resolution</label>
-                  <input
-                    value={resolution}
-                    onChange={(e) => setResolution(e.target.value)}
-                    placeholder="4K HDR"
-                    className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="block text-xs text-[#A1A1AA] mb-1">Description</label>
-                  <textarea
-                    rows={2}
-                    value={overview}
-                    onChange={(e) => setOverview(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
-                  />
+
+                {renderParentChildSelector()}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs text-[#A1A1AA] mb-1">
+                      {isAddingChildEpisode ? 'Episode Title' : 'Title'} <span className="text-[#E11D48]">*</span>
+                    </label>
+                    <input
+                      required
+                      value={title}
+                      onChange={(e) => setTitle(e.target.value)}
+                      placeholder={isAddingChildEpisode ? 'Episode title' : 'Stream title'}
+                      className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
+                  {renderGenreField()}
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs text-[#A1A1AA] mb-1">Description</label>
+                    <textarea
+                      rows={2}
+                      value={overview}
+                      onChange={(e) => setOverview(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
                 </div>
               </div>
             )}
@@ -535,11 +1010,11 @@ export function UploadModal({ open, attachItem, attachEpisode, onClose, onUpload
               </button>
               <button
                 type="submit"
-                disabled={uploading}
+                disabled={uploading || uploadingPoster}
                 className="flex items-center gap-2 px-5 py-2 rounded-lg bg-[#F4F4F5] hover:bg-white text-[#09090B] text-xs font-semibold disabled:opacity-50 cursor-pointer"
               >
                 {uploading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                Save Stream
+                {isAddingChildEpisode ? 'Save Episode' : 'Save Stream'}
               </button>
             </div>
           </form>

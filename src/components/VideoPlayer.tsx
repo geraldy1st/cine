@@ -28,6 +28,7 @@ interface VideoPlayerProps {
   providerLabel?: string | null;
   streamHint?: string | null;
   defaultSpeed?: number;
+  defaultSubtitleLang?: string;
   autoplayNext?: boolean;
   onClose: () => void;
   onSaveProgress: (positionSeconds: number, durationSeconds: number) => void;
@@ -46,6 +47,7 @@ export function VideoPlayer({
   providerLabel,
   streamHint,
   defaultSpeed = 1,
+  defaultSubtitleLang = 'off',
   autoplayNext = true,
   onClose,
   onSaveProgress,
@@ -63,6 +65,27 @@ export function VideoPlayer({
   const fallbackDuration = (episode?.runtimeMinutes ?? item.runtimeMinutes ?? 120) * 60;
   const initialPosition = episode?.progress?.positionSeconds ?? item.progress?.positionSeconds ?? 0;
 
+  const subtitleTracks = React.useMemo(
+    () =>
+      (item.tracks ?? []).filter(
+        (t) =>
+          t.trackType === 'subtitle' &&
+          (episode ? t.episodeId === episode.id || !t.episodeId : !t.episodeId),
+      ),
+    [item.tracks, episode],
+  );
+
+  const initialSubtitleLang = React.useMemo(() => {
+    if (defaultSubtitleLang && defaultSubtitleLang !== 'off') {
+      const preferred = subtitleTracks.find(
+        (t) => t.language.toLowerCase() === defaultSubtitleLang.toLowerCase(),
+      );
+      if (preferred) return preferred.language;
+    }
+    const markedDefault = subtitleTracks.find((t) => t.isDefault);
+    return markedDefault ? markedDefault.language : 'off';
+  }, [defaultSubtitleLang, subtitleTracks]);
+
   const [playing, setPlaying] = useState(true);
   const [currentTime, setCurrentTime] = useState(initialPosition > 5 ? initialPosition : 0);
   const [duration, setDuration] = useState(fallbackDuration);
@@ -70,11 +93,16 @@ export function VideoPlayer({
   const [muted, setMuted] = useState(false);
   const [speed, setSpeed] = useState(defaultSpeed);
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
-  const [subtitleLang, setSubtitleLang] = useState<'off' | 'en'>('off');
+  const [subtitleLang, setSubtitleLang] = useState<string>(initialSubtitleLang);
+  const [showSubtitleMenu, setShowSubtitleMenu] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [nextCountdown, setNextCountdown] = useState<number | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSubtitleLang(initialSubtitleLang);
+  }, [initialSubtitleLang]);
 
   // Locate next episode for auto-advance
   const nextEpisode = (() => {
@@ -88,9 +116,24 @@ export function VideoPlayer({
     setControlsVisible(true);
     if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
     hideTimerRef.current = window.setTimeout(() => {
-      if (playing && !showSpeedMenu) setControlsVisible(false);
+      if (playing && !showSpeedMenu && !showSubtitleMenu) setControlsVisible(false);
     }, 3200);
-  }, [playing, showSpeedMenu]);
+  }, [playing, showSpeedMenu, showSubtitleMenu]);
+
+  const applySubtitleSelection = useCallback((lang: string) => {
+    const video = videoRef.current;
+    if (!video || !video.textTracks) return;
+    for (let i = 0; i < video.textTracks.length; i += 1) {
+      const track = video.textTracks[i];
+      if (!track) continue;
+      const trackLang = (track.language || '').toLowerCase();
+      track.mode = lang !== 'off' && trackLang === lang.toLowerCase() ? 'showing' : 'hidden';
+    }
+  }, []);
+
+  useEffect(() => {
+    applySubtitleSelection(subtitleLang);
+  }, [subtitleLang, subtitleTracks, applySubtitleSelection]);
 
   // Attach real HLS or progressive media stream
   useEffect(() => {
@@ -129,6 +172,7 @@ export function VideoPlayer({
           video.currentTime = initialPosition;
         }
         video.playbackRate = speed;
+        applySubtitleSelection(subtitleLang);
         video.play().catch(() => setPlaying(false));
       };
       video.onerror = () => {
@@ -278,9 +322,17 @@ export function VideoPlayer({
         case 'f':
           toggleFullscreen();
           break;
-        case 'c':
-          setSubtitleLang((l) => (l === 'off' ? 'en' : 'off'));
+        case 'c': {
+          const cycle = ['off', ...subtitleTracks.map((t) => t.language)];
+          if (cycle.length > 1) {
+            const curIdx = cycle.findIndex((c) => c.toLowerCase() === subtitleLang.toLowerCase());
+            const nextLang = cycle[(curIdx + 1) % cycle.length] ?? 'off';
+            setSubtitleLang(nextLang);
+          } else {
+            setShowSubtitleMenu((v) => !v);
+          }
           break;
+        }
         case 'escape':
           if (!document.fullscreenElement) {
             onSaveProgress(currentTime, duration);
@@ -291,7 +343,7 @@ export function VideoPlayer({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [togglePlay, seek, currentTime, duration, toggleFullscreen, onSaveProgress, onClose]);
+  }, [togglePlay, seek, currentTime, duration, toggleFullscreen, onSaveProgress, onClose, subtitleLang, subtitleTracks]);
 
   const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
 
@@ -462,25 +514,23 @@ export function VideoPlayer({
             if (nextEpisode && autoplayNext) setNextCountdown(8);
           }}
         >
-          {(item.tracks ?? [])
-            .filter((t) => t.trackType === 'subtitle')
-            .map((t) => (
-              <track
-                key={t.id}
-                kind="subtitles"
-                src={t.trackRef}
-                srcLang={t.language}
-                label={t.label}
-                default={t.isDefault}
-              />
-            ))}
+          {subtitleTracks.map((t) => (
+            <track
+              key={t.id}
+              kind="subtitles"
+              src={t.trackRef}
+              srcLang={t.language}
+              label={t.label}
+              default={subtitleLang !== 'off' && t.language.toLowerCase() === subtitleLang.toLowerCase()}
+            />
+          ))}
         </video>
       )}
 
       {/* Subtle subtitle indicator when enabled in preview */}
-      {subtitleLang === 'en' && isPreview && (
+      {subtitleLang !== 'off' && isPreview && (
         <div className="pointer-events-none absolute bottom-24 left-1/2 -translate-x-1/2 px-4 py-1.5 rounded bg-black/70 text-sm text-white text-center max-w-xl">
-          Subtitles enabled · Upload a WebVTT (.vtt) track or use embedded video captions.
+          Subtitles ({subtitleTracks.find((t) => t.language === subtitleLang)?.label || subtitleLang.toUpperCase()}) · Attach a video file to display captions.
         </div>
       )}
 
@@ -627,21 +677,86 @@ export function VideoPlayer({
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2">
-            <button
-              type="button"
-              onClick={() => setSubtitleLang((l) => (l === 'off' ? 'en' : 'off'))}
-              aria-label="Toggle subtitles"
-              className={`p-2 rounded-lg transition-colors cursor-pointer ${
-                subtitleLang === 'en' ? 'bg-white/18 text-white' : 'text-[#D4D4D8] hover:text-white hover:bg-white/10'
-              }`}
-            >
-              <Subtitles className="w-4 h-4" />
-            </button>
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSubtitleMenu((v) => !v);
+                  setShowSpeedMenu(false);
+                }}
+                aria-label="Subtitles"
+                title="Subtitles (C)"
+                className={`flex items-center gap-1 px-2 py-2 rounded-lg transition-colors cursor-pointer ${
+                  subtitleLang !== 'off'
+                    ? 'bg-white/18 text-white'
+                    : 'text-[#D4D4D8] hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <Subtitles className="w-4 h-4" />
+                {subtitleLang !== 'off' && (
+                  <span className="hidden sm:inline font-mono text-[10px] uppercase">
+                    {subtitleLang}
+                  </span>
+                )}
+              </button>
+              {showSubtitleMenu && (
+                <div className="absolute bottom-11 right-0 w-52 rounded-xl bg-[#18181C] border border-white/10 py-1.5 shadow-2xl">
+                  <div className="px-3 py-1 text-[10px] font-mono uppercase tracking-wider text-[#71717A]">
+                    Subtitles
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSubtitleLang('off');
+                      setShowSubtitleMenu(false);
+                    }}
+                    className={`w-full px-3 py-1.5 text-left text-xs flex items-center justify-between transition-colors cursor-pointer ${
+                      subtitleLang === 'off' ? 'text-[#E11D48] bg-white/6' : 'text-[#E4E4E7] hover:bg-white/10'
+                    }`}
+                  >
+                    <span>Off</span>
+                    {subtitleLang === 'off' && <Check className="w-3.5 h-3.5" />}
+                  </button>
+                  {subtitleTracks.map((t) => {
+                    const active = subtitleLang.toLowerCase() === t.language.toLowerCase();
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          setSubtitleLang(t.language);
+                          setShowSubtitleMenu(false);
+                        }}
+                        className={`w-full px-3 py-1.5 text-left text-xs flex items-center justify-between transition-colors cursor-pointer ${
+                          active ? 'text-[#E11D48] bg-white/6' : 'text-[#E4E4E7] hover:bg-white/10'
+                        }`}
+                      >
+                        <span className="truncate">
+                          {t.label}{' '}
+                          <span className="font-mono text-[10px] text-[#71717A] uppercase ml-1">
+                            {t.language}
+                          </span>
+                        </span>
+                        {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                  {subtitleTracks.length === 0 && (
+                    <p className="px-3 py-2 text-[11px] text-[#71717A] leading-snug border-t border-white/8 mt-1">
+                      No subtitle tracks yet. Add English, French, or Spanish (.vtt / .srt) inside title details.
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
 
             <div className="relative">
               <button
                 type="button"
-                onClick={() => setShowSpeedMenu((v) => !v)}
+                onClick={() => {
+                  setShowSpeedMenu((v) => !v);
+                  setShowSubtitleMenu(false);
+                }}
                 className="px-2.5 py-1.5 rounded-lg font-mono text-xs text-[#E4E4E7] hover:bg-white/12 transition-colors cursor-pointer"
               >
                 {speed}×

@@ -197,3 +197,4 @@ export const ALLOWED_VIDEO_MIMES = new Set([
   'application/dash+xml',
 ]);
 export const ALLOWED_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+export const ALLOWED_SUBTITLE_EXTENSIONS = new Set(['.vtt', '.srt']);

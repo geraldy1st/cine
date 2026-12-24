@@ -4,8 +4,10 @@ import {
   Edit3,
   FolderPlus,
   Heart,
+  Image as ImageIcon,
   Play,
   Plus,
+  Subtitles,
   Trash2,
   Upload,
   X,
@@ -41,8 +43,25 @@ interface DetailModalProps {
     overview: string;
     runtimeMinutes: number | null;
     streamUrl?: string | null;
+    stillUrl?: string | null;
   }) => Promise<void>;
+  onDeleteEpisode: (seriesId: string, episodeId: string) => Promise<void>;
+  onUploadPoster: (itemId: string, file: File) => Promise<void>;
+  onAddSubtitle: (itemId: string, payload: {
+    language: string;
+    label: string;
+    file?: File | null;
+    subtitleUrl?: string;
+    isDefault?: boolean;
+  }) => Promise<boolean>;
+  onDeleteSubtitle: (itemId: string, trackId: string) => Promise<void>;
 }
+
+const SUBTITLE_LANGUAGES = [
+  { code: 'en', label: 'English' },
+  { code: 'fr', label: 'Français' },
+  { code: 'es', label: 'Español' },
+];
 
 export function DetailModal({
   item,
@@ -56,13 +75,29 @@ export function DetailModal({
   onDelete,
   onToggleCollection,
   onAddEpisode,
+  onDeleteEpisode,
+  onUploadPoster,
+  onAddSubtitle,
+  onDeleteSubtitle,
 }: DetailModalProps) {
+  const posterFileRef = React.useRef<HTMLInputElement>(null);
   const [selectedSeasonNum, setSelectedSeasonNum] = useState(1);
   const [editing, setEditing] = useState(false);
   const [showCollections, setShowCollections] = useState(false);
   const [showAddEpisode, setShowAddEpisode] = useState(false);
+  const [showAddSubtitle, setShowAddSubtitle] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [posterUploading, setPosterUploading] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+
+  // Subtitle form
+  const [subLang, setSubLang] = useState('en');
+  const [subMode, setSubMode] = useState<'file' | 'url'>('file');
+  const [subFile, setSubFile] = useState<File | null>(null);
+  const [subUrl, setSubUrl] = useState('');
+  const [subDefault, setSubDefault] = useState(false);
+  const [subBusy, setSubBusy] = useState(false);
 
   // Edit form
   const [editTitle, setEditTitle] = useState('');
@@ -81,6 +116,7 @@ export function DetailModal({
   const [epOverview, setEpOverview] = useState('');
   const [epRuntime, setEpRuntime] = useState('45');
   const [epUrl, setEpUrl] = useState('');
+  const [epStillUrl, setEpStillUrl] = useState('');
 
   useEffect(() => {
     if (!item) return;
@@ -88,6 +124,12 @@ export function DetailModal({
     setConfirmDelete(false);
     setShowCollections(false);
     setShowAddEpisode(false);
+    setShowAddSubtitle(false);
+    setEditError(null);
+    setSubFile(null);
+    setSubUrl('');
+    setSubDefault(false);
+    setEpStillUrl('');
     setSelectedSeasonNum(item.seasons?.[0]?.seasonNumber ?? 1);
     setEditTitle(item.title);
     setEditOverview(item.overview);
@@ -119,7 +161,7 @@ export function DetailModal({
     item.releaseYear ? String(item.releaseYear) : null,
     item.contentRating ?? null,
     item.genres.length > 0 ? item.genres.join(', ') : null,
-    item.mediaType === 'series'
+    item.mediaType === 'series' || item.mediaType === 'personal'
       ? `${item.seasons?.length ?? 0} Season${(item.seasons?.length ?? 0) === 1 ? '' : 's'}`
       : formatRuntime(item.runtimeMinutes) || null,
     item.resolution ?? null,
@@ -127,6 +169,15 @@ export function DetailModal({
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanedGenres = editGenres
+      .split(',')
+      .map((g) => g.trim())
+      .filter(Boolean);
+    if (cleanedGenres.length === 0) {
+      setEditError('Please enter at least one genre.');
+      return;
+    }
+    setEditError(null);
     setSaving(true);
     try {
       await onEditMetadata(item.id, {
@@ -134,10 +185,7 @@ export function DetailModal({
         overview: editOverview.trim(),
         releaseYear: editYear ? Number.parseInt(editYear, 10) : null,
         runtimeMinutes: editRuntime ? Number.parseInt(editRuntime, 10) : null,
-        genres: editGenres
-          .split(',')
-          .map((g) => g.trim())
-          .filter(Boolean),
+        genres: cleanedGenres,
         resolution: editResolution.trim() || null,
         streamUrl: editStreamUrl.trim() || undefined,
         mediaType: editType,
@@ -160,13 +208,40 @@ export function DetailModal({
         overview: epOverview.trim(),
         runtimeMinutes: epRuntime ? Number.parseInt(epRuntime, 10) : null,
         streamUrl: epUrl.trim() || undefined,
+        stillUrl: epStillUrl.trim() || undefined,
       });
       setEpTitle('');
       setEpOverview('');
       setEpUrl('');
+      setEpStillUrl('');
       setShowAddEpisode(false);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const subtitleTracks = (item.tracks ?? []).filter((t) => t.trackType === 'subtitle');
+
+  const handleSaveSubtitle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const langMeta = SUBTITLE_LANGUAGES.find((l) => l.code === subLang) ?? SUBTITLE_LANGUAGES[0]!;
+    setSubBusy(true);
+    try {
+      const ok = await onAddSubtitle(item.id, {
+        language: langMeta.code,
+        label: langMeta.label,
+        file: subMode === 'file' ? subFile : null,
+        subtitleUrl: subMode === 'url' ? subUrl.trim() : undefined,
+        isDefault: subDefault,
+      });
+      if (ok) {
+        setSubFile(null);
+        setSubUrl('');
+        setSubDefault(false);
+        setShowAddSubtitle(false);
+      }
+    } finally {
+      setSubBusy(false);
     }
   };
 
@@ -258,6 +333,33 @@ export function DetailModal({
                   >
                     <Upload className="w-4 h-4" />
                     {item.hasPlayableSource ? 'Replace File' : 'Attach Video'}
+                  </button>
+                  <input
+                    ref={posterFileRef}
+                    type="file"
+                    accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const img = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!img) return;
+                      setPosterUploading(true);
+                      try {
+                        await onUploadPoster(item.id, img);
+                      } finally {
+                        setPosterUploading(false);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={posterUploading}
+                    onClick={() => posterFileRef.current?.click()}
+                    className="p-2.5 rounded-lg bg-white/10 hover:bg-white/18 text-white transition-colors cursor-pointer disabled:opacity-50"
+                    aria-label="Upload preview image"
+                    title="Change preview image"
+                  >
+                    <ImageIcon className="w-4 h-4" />
                   </button>
                   <button
                     type="button"
@@ -358,10 +460,16 @@ export function DetailModal({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-[#A1A1AA] mb-1">Genres (comma separated)</label>
+                  <label className="block text-xs text-[#A1A1AA] mb-1">
+                    Genres (comma separated) <span className="text-[#E11D48]">*</span>
+                  </label>
                   <input
+                    required
                     value={editGenres}
-                    onChange={(e) => setEditGenres(e.target.value)}
+                    onChange={(e) => {
+                      setEditGenres(e.target.value);
+                      setEditError(null);
+                    }}
                     placeholder="Sci-Fi, Thriller"
                     className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
                   />
@@ -406,6 +514,11 @@ export function DetailModal({
                   className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
                 />
               </div>
+              {editError && (
+                <div className="p-2.5 rounded-lg bg-[#E11D48]/10 border border-[#E11D48]/30 text-xs text-[#FDA4AF]">
+                  {editError}
+                </div>
+              )}
               <div className="flex items-center justify-between pt-2">
                 <div>
                   {confirmDelete ? (
@@ -494,12 +607,166 @@ export function DetailModal({
             </div>
           )}
 
-          {/* Seasons & Episodes */}
-          {item.mediaType === 'series' && (
+          {/* Subtitles (English / French / Spanish) */}
+          {isAuthenticated && !isShowcase && (
+            <div className="pt-4 border-t border-white/8 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Subtitles className="w-4 h-4 text-[#A1A1AA]" />
+                  <h3 className="font-display text-sm font-bold text-white">Subtitles</h3>
+                  <span className="text-xs text-[#71717A] font-mono">
+                    {subtitleTracks.length > 0
+                      ? subtitleTracks.map((t) => t.label).join(' · ')
+                      : 'None attached'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAddSubtitle((v) => !v)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Subtitle
+                </button>
+              </div>
+
+              {subtitleTracks.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {subtitleTracks.map((track) => (
+                    <div
+                      key={track.id}
+                      className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#18181C] border border-white/10 text-xs text-[#E4E4E7]"
+                    >
+                      <span className="font-medium">{track.label}</span>
+                      <span className="font-mono text-[10px] text-[#71717A] uppercase">
+                        {track.language} · {track.format}
+                      </span>
+                      {track.isDefault && (
+                        <span className="text-[10px] text-[#FDA4AF]">Default</span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onDeleteSubtitle(item.id, track.id)}
+                        aria-label={`Remove ${track.label} subtitle`}
+                        className="text-[#71717A] hover:text-[#FDA4AF] transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {showAddSubtitle && (
+                <form
+                  onSubmit={handleSaveSubtitle}
+                  className="p-4 rounded-xl bg-[#18181C] border border-white/10 space-y-3"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-[#A1A1AA] mb-1">Language</label>
+                      <select
+                        value={subLang}
+                        onChange={(e) => setSubLang(e.target.value)}
+                        className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white focus:outline-none focus:border-[#E11D48]"
+                      >
+                        {SUBTITLE_LANGUAGES.map((l) => (
+                          <option key={l.code} value={l.code}>
+                            {l.label} ({l.code.toUpperCase()})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs text-[#A1A1AA] mb-1">Source</label>
+                      <div className="flex items-center gap-1 p-1 rounded-lg bg-[#101014] border border-white/10">
+                        <button
+                          type="button"
+                          onClick={() => setSubMode('file')}
+                          className={`flex-1 py-1.5 rounded text-xs font-medium cursor-pointer transition-colors ${
+                            subMode === 'file' ? 'bg-white/12 text-white' : 'text-[#A1A1AA] hover:text-white'
+                          }`}
+                        >
+                          Upload .vtt / .srt
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSubMode('url')}
+                          className={`flex-1 py-1.5 rounded text-xs font-medium cursor-pointer transition-colors ${
+                            subMode === 'url' ? 'bg-white/12 text-white' : 'text-[#A1A1AA] hover:text-white'
+                          }`}
+                        >
+                          Subtitle URL
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {subMode === 'file' ? (
+                    <div>
+                      <label className="block text-xs text-[#A1A1AA] mb-1">
+                        Subtitle file (.srt is automatically converted to WebVTT)
+                      </label>
+                      <input
+                        type="file"
+                        accept=".vtt,.srt,text/vtt"
+                        onChange={(e) => setSubFile(e.target.files?.[0] ?? null)}
+                        className="w-full text-xs text-[#D4D4D8] file:mr-3 file:px-3 file:py-1.5 file:rounded-md file:border-0 file:bg-white/10 file:text-xs file:font-medium file:text-white hover:file:bg-white/20 cursor-pointer"
+                      />
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="block text-xs text-[#A1A1AA] mb-1">HTTPS subtitle URL (.vtt)</label>
+                      <input
+                        type="url"
+                        value={subUrl}
+                        onChange={(e) => setSubUrl(e.target.value)}
+                        placeholder="https://example.com/movie-fr.vtt"
+                        className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono focus:outline-none focus:border-[#E11D48]"
+                      />
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <label className="flex items-center gap-2 text-xs text-[#D4D4D8] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={subDefault}
+                        onChange={(e) => setSubDefault(e.target.checked)}
+                        className="w-3.5 h-3.5 accent-[#E11D48]"
+                      />
+                      Set as default subtitle track
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowAddSubtitle(false)}
+                        className="px-3 py-1.5 text-xs text-[#A1A1AA] hover:text-white cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={subBusy || (subMode === 'file' ? !subFile : !subUrl.trim())}
+                        className="px-4 py-1.5 rounded-lg bg-[#F4F4F5] hover:bg-white text-[#09090B] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        {subBusy ? 'Saving...' : 'Save Subtitle'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
+
+          {/* Seasons & Episodes (Parent -> Child for TV Shows & Personal Series) */}
+          {(item.mediaType === 'series' || item.mediaType === 'personal') && (
             <div className="pt-4 border-t border-white/8">
               <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-                <div className="flex items-center gap-2">
-                  <h3 className="font-display text-lg font-bold text-white mr-2">Episodes</h3>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="font-display text-lg font-bold text-white mr-1">
+                    {item.mediaType === 'personal' ? 'Episodes & Clips' : 'Episodes'}
+                  </h3>
                   {(item.seasons ?? []).map((s) => (
                     <button
                       key={s.id}
@@ -566,8 +833,14 @@ export function DetailModal({
                   <input
                     value={epUrl}
                     onChange={(e) => setEpUrl(e.target.value)}
-                    placeholder="Stream URL (optional)"
+                    placeholder="Stream URL (YouTube, Drive, etc.)"
                     className="px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono"
+                  />
+                  <input
+                    value={epStillUrl}
+                    onChange={(e) => setEpStillUrl(e.target.value)}
+                    placeholder="Preview image URL (optional — auto-fetched for YouTube/Vimeo/kDrive)"
+                    className="sm:col-span-3 px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono"
                   />
                   <textarea
                     rows={2}
@@ -598,7 +871,7 @@ export function DetailModal({
               <div className="divide-y divide-white/8">
                 {(activeSeason?.episodes ?? []).length === 0 ? (
                   <p className="py-6 text-sm text-[#71717A]">
-                    No episodes added yet. Add your first season and episode above.
+                    No episodes added yet. Add child episodes under this parent {item.mediaType === 'personal' ? 'personal series' : 'TV show'} above.
                   </p>
                 ) : (
                   (activeSeason?.episodes ?? []).map((ep) => (
@@ -652,15 +925,26 @@ export function DetailModal({
                         <p className="text-xs text-[#A1A1AA] line-clamp-2 mt-1">{ep.overview}</p>
                       </div>
                       {isAuthenticated && !isShowcase && (
-                        <button
-                          type="button"
-                          onClick={() => onAttachMedia(item, ep)}
-                          title="Upload episode video"
-                          aria-label={`Upload video for ${ep.title}`}
-                          className="p-2 rounded-lg text-[#71717A] hover:text-white hover:bg-white/10 transition-colors cursor-pointer shrink-0"
-                        >
-                          <Upload className="w-4 h-4" />
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onAttachMedia(item, ep)}
+                            title="Upload episode video"
+                            aria-label={`Upload video for ${ep.title}`}
+                            className="p-2 rounded-lg text-[#71717A] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                          >
+                            <Upload className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteEpisode(item.id, ep.id)}
+                            title="Remove episode"
+                            aria-label={`Remove ${ep.title}`}
+                            className="p-2 rounded-lg text-[#71717A] hover:text-[#FDA4AF] hover:bg-white/10 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       )}
                     </div>
                   ))

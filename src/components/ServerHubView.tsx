@@ -560,7 +560,7 @@ export function ServerHubView({
           <div>
             <h3 className="font-semibold text-[#F4F4F5]">Cloud Share Links</h3>
             <p className="text-xs text-[#A1A1AA] mt-1 leading-relaxed">
-              Paste links from Google Drive, Dropbox, MEGA, pCloud, OneDrive, YouTube, or Vimeo directly in My Library under Cloud / Stream Link.
+              Paste links from Google Drive, Dropbox, MEGA, pCloud, Infomaniak kDrive, OneDrive, YouTube, or Vimeo directly in My Library under Cloud / Stream Link.
             </p>
           </div>
           <div>

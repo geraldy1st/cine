@@ -6,7 +6,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { CheckCircle2, Heart, Info, Play, Upload, AlertCircle } from 'lucide-react';
-import { auth, authFetch, logOut } from './lib/firebase.ts';
+import { auth, authFetch, getAuthToken, logOut } from './lib/firebase.ts';
 import type {
   AppView,
   CollectionDTO,
@@ -306,6 +306,7 @@ export default function App() {
       overview: string;
       runtimeMinutes: number | null;
       streamUrl?: string | null;
+      stillUrl?: string | null;
     },
   ) => {
     const res = await authFetch(`/api/media/${seriesId}/episodes`, {
@@ -319,6 +320,117 @@ export default function App() {
     }
     showToast('Episode added.');
     await loadAccountData();
+  };
+
+  const handleDeleteEpisode = async (seriesId: string, episodeId: string) => {
+    const res = await authFetch(`/api/media/${seriesId}/episodes/${episodeId}`, {
+      method: 'DELETE',
+    });
+    if (res.ok) {
+      showToast('Episode removed.');
+      await loadAccountData();
+    } else {
+      showToast('Could not remove episode.', 'error');
+    }
+  };
+
+  const handleUploadPoster = async (itemId: string, file: File) => {
+    try {
+      const token = await getAuthToken();
+      if (!token) {
+        showToast('Please sign in to upload a preview image.', 'error');
+        return;
+      }
+      const formData = new FormData();
+      formData.append('poster', file);
+      const upRes = await fetch('/api/uploads/poster', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: formData,
+      });
+      const upData = (await upRes.json()) as { posterUrl?: string; error?: string };
+      if (!upRes.ok || !upData.posterUrl) {
+        showToast(upData.error || 'Could not upload preview image.', 'error');
+        return;
+      }
+      const patchRes = await authFetch(`/api/media/${itemId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ posterUrl: upData.posterUrl, backdropUrl: upData.posterUrl }),
+      });
+      if (!patchRes.ok) {
+        showToast('Uploaded image could not be attached.', 'error');
+        return;
+      }
+      showToast('Preview image updated.');
+      await loadAccountData();
+    } catch {
+      showToast('Failed to update preview image.', 'error');
+    }
+  };
+
+  const handleAddSubtitle = async (
+    itemId: string,
+    payload: {
+      language: string;
+      label: string;
+      file?: File | null;
+      subtitleUrl?: string;
+      isDefault?: boolean;
+    },
+  ): Promise<boolean> => {
+    try {
+      let res: Response;
+      if (payload.file) {
+        const token = await getAuthToken();
+        if (!token) {
+          showToast('Please sign in to upload subtitles.', 'error');
+          return false;
+        }
+        const formData = new FormData();
+        formData.append('subtitle', payload.file);
+        formData.append('language', payload.language);
+        formData.append('label', payload.label);
+        formData.append('isDefault', String(Boolean(payload.isDefault)));
+        res = await fetch(`/api/media/${itemId}/subtitles`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: formData,
+        });
+      } else {
+        res = await authFetch(`/api/media/${itemId}/subtitles`, {
+          method: 'POST',
+          body: JSON.stringify({
+            language: payload.language,
+            label: payload.label,
+            subtitleUrl: payload.subtitleUrl,
+            isDefault: Boolean(payload.isDefault),
+          }),
+        });
+      }
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        showToast(data.error || 'Could not save subtitle track.', 'error');
+        return false;
+      }
+      showToast(`${payload.label} subtitles saved.`);
+      await loadAccountData();
+      return true;
+    } catch {
+      showToast('Failed to upload subtitle track.', 'error');
+      return false;
+    }
+  };
+
+  const handleDeleteSubtitle = async (itemId: string, trackId: string) => {
+    const res = await authFetch(`/api/media/${itemId}/subtitles/${trackId}`, {
+      method: 'DELETE',
+    });
+    if (res.ok) {
+      showToast('Subtitle track removed.');
+      await loadAccountData();
+    } else {
+      showToast('Could not remove subtitle track.', 'error');
+    }
   };
 
   const handleCreateCollection = async (name: string, description: string) => {
@@ -665,6 +777,10 @@ export default function App() {
         onDelete={handleDeleteItem}
         onToggleCollection={handleToggleCollectionItem}
         onAddEpisode={handleAddEpisode}
+        onDeleteEpisode={handleDeleteEpisode}
+        onUploadPoster={handleUploadPoster}
+        onAddSubtitle={handleAddSubtitle}
+        onDeleteSubtitle={handleDeleteSubtitle}
       />
 
       {playback && (
@@ -677,6 +793,7 @@ export default function App() {
           providerLabel={playback.providerLabel}
           streamHint={playback.streamHint}
           defaultSpeed={user?.preferences.defaultPlaybackSpeed ?? 1}
+          defaultSubtitleLang={user?.preferences.defaultSubtitleLang ?? 'off'}
           autoplayNext={user?.preferences.autoplayNextEpisode ?? true}
           onClose={() => setPlayback(null)}
           onSaveProgress={handleSaveProgress}
@@ -698,6 +815,9 @@ export default function App() {
         open={uploadState.open}
         attachItem={uploadState.attachItem}
         attachEpisode={uploadState.attachEpisode}
+        parentCandidates={items.filter(
+          (i) => !i.id.startsWith('showcase-') && (i.mediaType === 'series' || i.mediaType === 'personal'),
+        )}
         onClose={() => setUploadState({ open: false, attachItem: null, attachEpisode: null })}
         onUploaded={async () => {
           showToast('Media saved to your library.');
