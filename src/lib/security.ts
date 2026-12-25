@@ -185,12 +185,36 @@ export function resolveSafeUploadPath(uploadDir: string, storageKey: string): st
   return resolved;
 }
 
-export const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.webm', '.mov', '.mkv', '.m3u8', '.mpd']);
+export const ALLOWED_AUDIO_EXTENSIONS = new Set(['.mp3', '.m4a', '.aac', '.ogg', '.wav', '.opus']);
+export const ALLOWED_VIDEO_EXTENSIONS = new Set([
+  '.mp4',
+  '.webm',
+  '.mov',
+  '.mkv',
+  '.m3u8',
+  '.mpd',
+  '.mp3',
+  '.m4a',
+  '.aac',
+  '.ogg',
+  '.wav',
+  '.opus',
+]);
 export const ALLOWED_VIDEO_MIMES = new Set([
   'video/mp4',
   'video/webm',
   'video/quicktime',
   'video/x-matroska',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/mp4',
+  'audio/x-m4a',
+  'audio/aac',
+  'audio/ogg',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/opus',
+  'audio/webm',
   'application/octet-stream',
   'application/vnd.apple.mpegurl',
   'application/x-mpegURL',

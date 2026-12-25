@@ -5,7 +5,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
-import { CheckCircle2, Heart, Info, Play, Upload, AlertCircle } from 'lucide-react';
+import { CheckCircle2, Heart, Info, Play, Search, AlertCircle, X } from 'lucide-react';
 import { auth, authFetch, getAuthToken, logOut } from './lib/firebase.ts';
 import type {
   AppView,
@@ -13,6 +13,7 @@ import type {
   EpisodeDTO,
   MediaItemDTO,
   MediaServerDTO,
+  MediaType,
   PlaybackMode,
   UploadJobDTO,
   UserPreferences,
@@ -21,6 +22,8 @@ import type {
 import { SHOWCASE_COLLECTIONS, SHOWCASE_ITEMS, formatRuntime } from './data/showcaseCatalog.ts';
 import { Navbar } from './components/Navbar.tsx';
 import { MediaRow } from './components/MediaRow.tsx';
+import { MediaCard } from './components/MediaCard.tsx';
+import { ClipsFeedView } from './components/ClipsFeedView.tsx';
 import { DetailModal } from './components/DetailModal.tsx';
 import { VideoPlayer } from './components/VideoPlayer.tsx';
 import { UploadModal } from './components/UploadModal.tsx';
@@ -66,6 +69,10 @@ export default function App() {
     attachEpisode: EpisodeDTO | null;
   }>({ open: false, attachItem: null, attachEpisode: null });
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [homeQuery, setHomeQuery] = useState('');
+  const [homeSearchType, setHomeSearchType] = useState<
+    'all' | 'movie' | 'clip' | 'podcast' | 'series' | 'anime' | 'kids'
+  >('all');
 
   const showToast = useCallback((text: string, tone: 'ok' | 'error' = 'ok') => {
     const id = Date.now() + Math.random();
@@ -134,12 +141,16 @@ export default function App() {
   );
   const recentlyAdded = useMemo(() => [...items].slice(0, 12), [items]);
   const movies = useMemo(() => items.filter((i) => i.mediaType === 'movie'), [items]);
+  const clipItems = useMemo(() => items.filter((i) => i.mediaType === 'clip'), [items]);
   const series = useMemo(() => items.filter((i) => i.mediaType === 'series'), [items]);
+  const animeItems = useMemo(() => items.filter((i) => i.mediaType === 'anime'), [items]);
+  const kidsItems = useMemo(() => items.filter((i) => i.mediaType === 'kids'), [items]);
+  const podcastItems = useMemo(() => items.filter((i) => i.mediaType === 'podcast'), [items]);
   const publicShared = useMemo(
     () => items.filter((i) => !i.id.startsWith('showcase-') && i.isPublic),
     [items],
   );
-  const myFavorites = useMemo(() => items.filter((i) => i.isFavorite), [items]);
+  const myWishList = useMemo(() => items.filter((i) => i.isFavorite), [items]);
   const recentlyWatched = useMemo(
     () =>
       items
@@ -155,6 +166,22 @@ export default function App() {
     () => [...items].sort((a, b) => Number(b.rating ?? 0) - Number(a.rating ?? 0)),
     [items],
   );
+  const homeSearchResults = useMemo(() => {
+    const q = homeQuery.trim().toLowerCase();
+    return items.filter((item) => {
+      if (homeSearchType !== 'all' && item.mediaType !== homeSearchType) return false;
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.overview.toLowerCase().includes(q) ||
+        item.genres.some((g) => g.toLowerCase().includes(q)) ||
+        item.mediaType.toLowerCase().includes(q) ||
+        (item.releaseYear ? String(item.releaseYear).includes(q) : false) ||
+        (item.ownerName ? item.ownerName.toLowerCase().includes(q) : false)
+      );
+    });
+  }, [items, homeQuery, homeSearchType]);
+  const isHomeSearching = Boolean(homeQuery.trim()) || homeSearchType !== 'all';
 
   const handlePlay = useCallback(
     async (item: MediaItemDTO, episode?: EpisodeDTO | null) => {
@@ -219,10 +246,10 @@ export default function App() {
           setSelectedItem((cur) =>
             cur && cur.id === item.id ? { ...cur, isFavorite: data.isFavorite } : cur,
           );
-          showToast(data.isFavorite ? 'Added to favorites.' : 'Removed from favorites.');
+          showToast(data.isFavorite ? 'Added to Wish List.' : 'Removed from Wish List.');
         }
       } catch {
-        showToast('Could not update favorites.', 'error');
+        showToast('Could not update Wish List.', 'error');
       }
     },
     [user, showToast],
@@ -274,7 +301,10 @@ export default function App() {
       genres: string[];
       resolution: string | null;
       streamUrl?: string | null;
-      mediaType: 'movie' | 'series' | 'personal';
+      posterUrl?: string | null;
+      backdropUrl?: string | null;
+      rating?: string | null;
+      mediaType: MediaType;
       isPublic?: boolean;
     },
   ) => {
@@ -528,215 +558,312 @@ export default function App() {
       <main className="flex-1">
         {activeView === 'home' && (
           <div className="pb-28">
-            {/* Featured Cinematic Hero Banner */}
-            {featured && (
-              <section className="relative w-full min-h-[76vh] max-h-[820px] flex items-end overflow-hidden bg-[#09090B]">
-                {(featured.backdropUrl || featured.posterUrl) && (
-                  <img
-                    src={featured.backdropUrl || featured.posterUrl || ''}
-                    alt={featured.title}
-                    referrerPolicy="no-referrer"
-                    className="absolute inset-0 w-full h-full object-cover object-center"
+            {/* Home Search Bar */}
+            <section className="pt-18 md:pt-20 pb-3 px-5 md:px-10 max-w-[1440px] mx-auto">
+              <div className="flex flex-col lg:flex-row lg:items-center gap-3">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-[#71717A] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={homeQuery}
+                    onChange={(e) => setHomeQuery(e.target.value)}
+                    placeholder="Search movies, clips, podcasts, shows, genres..."
+                    aria-label="Search movies, clips, and podcasts"
+                    className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-[#121216] border border-white/10 text-sm text-white placeholder-[#71717A] focus:outline-none focus:border-[#E11D48]"
                   />
-                )}
-                <div className="absolute inset-0 bg-gradient-to-t from-[#09090B] via-[#09090B]/45 to-[#09090B]/20" />
-                <div className="absolute inset-0 bg-gradient-to-r from-[#09090B]/92 via-[#09090B]/40 to-transparent" />
-
-                <div className="relative z-10 max-w-[1440px] mx-auto w-full px-5 md:px-10 pt-28 pb-12 sm:pb-16">
-                  <div className="max-w-xl">
-                    <p className="text-xs font-medium tracking-[0.12em] text-[#E4E4E7]/80 uppercase mb-3">
-                      Featured in your vault
-                    </p>
-                    <h1 className="font-display text-4xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight text-white leading-[1.05] text-balance">
-                      {featured.title}
-                    </h1>
-
-                    {featuredMeta.length > 0 && (
-                      <div className="mt-3.5 flex flex-wrap items-center gap-2 text-xs sm:text-sm text-[#D4D4D8]">
-                        {featuredMeta.map((part, idx) => (
-                          <React.Fragment key={idx}>
-                            {idx > 0 && <span aria-hidden="true">·</span>}
-                            <span>{part}</span>
-                          </React.Fragment>
-                        ))}
-                      </div>
-                    )}
-
-                    <p className="mt-4 text-sm sm:text-[15px] leading-relaxed text-[#D4D4D8] line-clamp-3">
-                      {featured.overview}
-                    </p>
-
-                    <div className="mt-7 flex flex-wrap items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() => handlePlay(featured)}
-                        className="flex items-center gap-2 px-6 py-3 rounded-lg bg-[#F4F4F5] hover:bg-white text-[#09090B] text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        <Play className="w-4 h-4 fill-current" />
-                        {featured.progress && featured.progress.percentComplete > 1 && !featured.progress.completed
-                          ? 'Resume'
-                          : 'Play'}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setSelectedItem(featured)}
-                        className="flex items-center gap-2 px-5 py-3 rounded-lg bg-white/14 hover:bg-white/22 backdrop-blur-sm text-white text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        <Info className="w-4 h-4" />
-                        More Info
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => handleToggleFavorite(featured)}
-                        aria-label={featured.isFavorite ? 'Remove from favorites' : 'Add to favorites'}
-                        className={`p-3 rounded-lg transition-colors cursor-pointer ${
-                          featured.isFavorite
-                            ? 'bg-[#E11D48] text-white'
-                            : 'bg-white/12 hover:bg-white/20 text-white'
-                        }`}
-                      >
-                        <Heart className={`w-4 h-4 ${featured.isFavorite ? 'fill-current' : ''}`} />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </section>
-            )}
-
-            {/* Horizontal Scrolling Rails */}
-            <div className="space-y-4 -mt-4 relative z-20">
-              {loadingLibrary && !authReady ? null : (
-                <>
-                  <MediaRow
-                    title="Continue Watching"
-                    subtitle="Pick up exactly where you left off across devices"
-                    items={continueWatching}
-                    wide
-                    onSelect={setSelectedItem}
-                    onPlay={(item) => handlePlay(item)}
-                    onToggleFavorite={handleToggleFavorite}
-                  />
-                  <MediaRow
-                    title="Recently Added"
-                    items={recentlyAdded}
-                    onSelect={setSelectedItem}
-                    onPlay={(item) => handlePlay(item)}
-                    onToggleFavorite={handleToggleFavorite}
-                    action={
-                      <button
-                        type="button"
-                        onClick={() =>
-                          user
-                            ? setUploadState({ open: true, attachItem: null, attachEpisode: null })
-                            : setAuthOpen(true)
-                        }
-                        className="hidden sm:flex items-center gap-1.5 text-xs font-medium text-[#A1A1AA] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        <Upload className="w-3.5 h-3.5" />
-                        Add Media
-                      </button>
-                    }
-                  />
-                  <MediaRow
-                    title="Popular Movies"
-                    items={movies}
-                    onSelect={setSelectedItem}
-                    onPlay={(item) => handlePlay(item)}
-                    onToggleFavorite={handleToggleFavorite}
-                  />
-                  <MediaRow
-                    title="My Favorites"
-                    items={myFavorites}
-                    onSelect={setSelectedItem}
-                    onPlay={(item) => handlePlay(item)}
-                    onToggleFavorite={handleToggleFavorite}
-                  />
-                  <MediaRow
-                    title="TV Shows"
-                    items={series}
-                    onSelect={setSelectedItem}
-                    onPlay={(item) => handlePlay(item)}
-                    onToggleFavorite={handleToggleFavorite}
-                  />
-                  {publicShared.length > 0 && (
-                    <MediaRow
-                      title="Public Videos"
-                      subtitle="Shared by users for everyone on CINEVAULT to watch"
-                      items={publicShared}
-                      onSelect={setSelectedItem}
-                      onPlay={(item) => handlePlay(item)}
-                      onToggleFavorite={handleToggleFavorite}
-                    />
+                  {homeQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setHomeQuery('')}
+                      aria-label="Clear search query"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-[#71717A] hover:text-white cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
                   )}
-                  <MediaRow
-                    title="Recommended for You"
-                    items={recommended}
-                    onSelect={setSelectedItem}
-                    onPlay={(item) => handlePlay(item)}
-                    onToggleFavorite={handleToggleFavorite}
-                  />
-                  <MediaRow
-                    title="Recently Watched"
-                    items={recentlyWatched}
-                    onSelect={setSelectedItem}
-                    onPlay={(item) => handlePlay(item)}
-                    onToggleFavorite={handleToggleFavorite}
-                  />
-                  {collections.map((col) => {
-                    const colItems = items.filter((i) => col.itemIds.includes(i.id));
-                    return (
+                </div>
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                  {(
+                    [
+                      { id: 'all', label: 'All' },
+                      { id: 'movie', label: 'Movies' },
+                      { id: 'clip', label: 'Clips' },
+                      { id: 'podcast', label: 'Podcasts' },
+                      { id: 'series', label: 'TV Shows' },
+                      { id: 'anime', label: 'Anime' },
+                      { id: 'kids', label: 'Kids' },
+                    ] as const
+                  ).map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setHomeSearchType(cat.id)}
+                      className={`px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        homeSearchType === cat.id
+                          ? 'bg-[#E11D48] text-white'
+                          : 'bg-[#121216] border border-white/8 text-[#A1A1AA] hover:text-white'
+                      }`}
+                    >
+                      {cat.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </section>
+
+            {isHomeSearching ? (
+              <section className="px-5 md:px-10 pt-3 max-w-[1440px] mx-auto">
+                <div className="flex items-center justify-between gap-3 mb-5">
+                  <div>
+                    <h2 className="font-display text-xl sm:text-2xl font-bold text-white">
+                      Search Results
+                    </h2>
+                    <p className="text-xs text-[#A1A1AA] mt-0.5">
+                      {homeSearchResults.length}{' '}
+                      {homeSearchResults.length === 1 ? 'title' : 'titles'} matching your search
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHomeQuery('');
+                      setHomeSearchType('all');
+                    }}
+                    className="px-3.5 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 text-xs font-medium text-white cursor-pointer"
+                  >
+                    Clear search
+                  </button>
+                </div>
+
+                {homeSearchResults.length === 0 ? (
+                  <div className="py-16 text-center rounded-2xl border border-white/8 bg-[#101014]">
+                    <p className="text-sm font-medium text-white">
+                      No movies, clips, or podcasts matched your search.
+                    </p>
+                    <p className="text-xs text-[#71717A] mt-1">
+                      Try another keyword or reset the category filter.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 sm:gap-5">
+                    {homeSearchResults.map((item) => (
+                      <div key={item.id} className="[&>div]:!w-full">
+                        <MediaCard
+                          item={item}
+                          onSelect={setSelectedItem}
+                          onPlay={(m) => handlePlay(m)}
+                          onToggleFavorite={handleToggleFavorite}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            ) : (
+              <>
+                {/* Featured Cinematic Hero Banner */}
+                {featured && (
+                  <section className="relative w-full min-h-[70vh] max-h-[760px] flex items-end overflow-hidden bg-[#09090B]">
+                    {(featured.backdropUrl || featured.posterUrl) && (
+                      <img
+                        src={featured.backdropUrl || featured.posterUrl || ''}
+                        alt={featured.title}
+                        referrerPolicy="no-referrer"
+                        className="absolute inset-0 w-full h-full object-cover object-center"
+                      />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-t from-[#09090B] via-[#09090B]/45 to-[#09090B]/20" />
+                    <div className="absolute inset-0 bg-gradient-to-r from-[#09090B]/92 via-[#09090B]/40 to-transparent" />
+
+                    <div className="relative z-10 max-w-[1440px] mx-auto w-full px-5 md:px-10 pt-20 pb-12 sm:pb-16">
+                      <div className="max-w-xl">
+                        <p className="text-xs font-medium tracking-[0.12em] text-[#E4E4E7]/80 uppercase mb-3">
+                          Featured in your vault
+                        </p>
+                        <h1 className="font-display text-4xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight text-white leading-[1.05] text-balance">
+                          {featured.title}
+                        </h1>
+
+                        {featuredMeta.length > 0 && (
+                          <div className="mt-3.5 flex flex-wrap items-center gap-2 text-xs sm:text-sm text-[#D4D4D8]">
+                            {featuredMeta.map((part, idx) => (
+                              <React.Fragment key={idx}>
+                                {idx > 0 && <span aria-hidden="true">·</span>}
+                                <span>{part}</span>
+                              </React.Fragment>
+                            ))}
+                          </div>
+                        )}
+
+                        <p className="mt-4 text-sm sm:text-[15px] leading-relaxed text-[#D4D4D8] line-clamp-3">
+                          {featured.overview}
+                        </p>
+
+                        <div className="mt-7 flex flex-wrap items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => handlePlay(featured)}
+                            className="flex items-center gap-2 px-6 py-3 rounded-lg bg-[#F4F4F5] hover:bg-white text-[#09090B] text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <Play className="w-4 h-4 fill-current" />
+                            {featured.progress && featured.progress.percentComplete > 1 && !featured.progress.completed
+                              ? 'Resume Playback'
+                              : 'Play'}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setSelectedItem(featured)}
+                            className="flex items-center gap-2 px-5 py-3 rounded-lg bg-white/14 hover:bg-white/22 backdrop-blur-sm text-white text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <Info className="w-4 h-4" />
+                            More Info
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleToggleFavorite(featured)}
+                            aria-label={featured.isFavorite ? 'Remove from Wish List' : 'Add to Wish List'}
+                            className={`p-3 rounded-lg transition-colors cursor-pointer ${
+                              featured.isFavorite
+                                ? 'bg-[#E11D48] text-white'
+                                : 'bg-white/12 hover:bg-white/20 text-white'
+                            }`}
+                          >
+                            <Heart className={`w-4 h-4 ${featured.isFavorite ? 'fill-current' : ''}`} />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+                )}
+
+                {/* Horizontal Scrolling Rails */}
+                <div className="space-y-4 -mt-4 relative z-20">
+                  {loadingLibrary && !authReady ? null : (
+                    <>
                       <MediaRow
-                        key={col.id}
-                        title={col.name}
-                        subtitle={col.description || 'Personal collection'}
-                        items={colItems}
+                        title="Continue Watching"
+                        subtitle="Pick up exactly where you left off across devices"
+                        items={continueWatching}
+                        wide
                         onSelect={setSelectedItem}
                         onPlay={(item) => handlePlay(item)}
                         onToggleFavorite={handleToggleFavorite}
                       />
-                    );
-                  })}
-                </>
-              )}
-            </div>
+                      <MediaRow
+                        title="Recently Added"
+                        items={recentlyAdded}
+                        onSelect={setSelectedItem}
+                        onPlay={(item) => handlePlay(item)}
+                        onToggleFavorite={handleToggleFavorite}
+                      />
+                      <MediaRow
+                        title="Clips"
+                        subtitle="Short vertical reels up to 5 minutes"
+                        items={clipItems}
+                        onSelect={setSelectedItem}
+                        onPlay={() => setActiveView('clips')}
+                        onToggleFavorite={handleToggleFavorite}
+                      />
+                      <MediaRow
+                        title="Popular Movies"
+                        items={movies}
+                        onSelect={setSelectedItem}
+                        onPlay={(item) => handlePlay(item)}
+                        onToggleFavorite={handleToggleFavorite}
+                      />
+                      <MediaRow
+                        title="Wish List"
+                        items={myWishList}
+                        onSelect={setSelectedItem}
+                        onPlay={(item) => handlePlay(item)}
+                        onToggleFavorite={handleToggleFavorite}
+                      />
+                      <MediaRow
+                        title="TV Shows"
+                        items={series}
+                        onSelect={setSelectedItem}
+                        onPlay={(item) => handlePlay(item)}
+                        onToggleFavorite={handleToggleFavorite}
+                      />
+                      <MediaRow
+                        title="Anime"
+                        subtitle="Illustrated anime features and series"
+                        items={animeItems}
+                        onSelect={setSelectedItem}
+                        onPlay={(item) => handlePlay(item)}
+                        onToggleFavorite={handleToggleFavorite}
+                      />
+                      <MediaRow
+                        title="Kids & Family"
+                        subtitle="Illustrated movies and adventures for kids"
+                        items={kidsItems}
+                        onSelect={setSelectedItem}
+                        onPlay={(item) => handlePlay(item)}
+                        onToggleFavorite={handleToggleFavorite}
+                      />
+                      <MediaRow
+                        title="Podcasts"
+                        subtitle="Video & audio shows · Listen with your mobile screen off"
+                        items={podcastItems}
+                        onSelect={setSelectedItem}
+                        onPlay={(item) => handlePlay(item)}
+                        onToggleFavorite={handleToggleFavorite}
+                      />
+                      {publicShared.length > 0 && (
+                        <MediaRow
+                          title="Public Videos"
+                          subtitle="Shared by users for everyone on CINEVAULT to watch"
+                          items={publicShared}
+                          onSelect={setSelectedItem}
+                          onPlay={(item) => handlePlay(item)}
+                          onToggleFavorite={handleToggleFavorite}
+                        />
+                      )}
+                      <MediaRow
+                        title="Recommended for You"
+                        items={recommended}
+                        onSelect={setSelectedItem}
+                        onPlay={(item) => handlePlay(item)}
+                        onToggleFavorite={handleToggleFavorite}
+                      />
+                      <MediaRow
+                        title="Recently Watched"
+                        items={recentlyWatched}
+                        onSelect={setSelectedItem}
+                        onPlay={(item) => handlePlay(item)}
+                        onToggleFavorite={handleToggleFavorite}
+                      />
+                      {collections.map((col) => {
+                        const colItems = items.filter((i) => col.itemIds.includes(i.id));
+                        return (
+                          <MediaRow
+                            key={col.id}
+                            title={col.name}
+                            subtitle={col.description || 'Personal collection'}
+                            items={colItems}
+                            onSelect={setSelectedItem}
+                            onPlay={(item) => handlePlay(item)}
+                            onToggleFavorite={handleToggleFavorite}
+                          />
+                        );
+                      })}
+                    </>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         )}
 
-        {activeView === 'movies' && (
-          <LibraryView
-            heading="Movies"
-            initialFilter="movie"
-            items={items}
-            collections={collections}
-            uploads={uploads}
+        {activeView === 'clips' && (
+          <ClipsFeedView
+            clips={clipItems}
             isAuthenticated={Boolean(user)}
             onSelect={setSelectedItem}
-            onPlay={(item) => handlePlay(item)}
             onToggleFavorite={handleToggleFavorite}
-            onOpenUpload={() => setUploadState({ open: true, attachItem: null, attachEpisode: null })}
-            onCreateCollection={handleCreateCollection}
-            onDeleteCollection={handleDeleteCollection}
-            onOpenAuth={() => setAuthOpen(true)}
-          />
-        )}
-
-        {activeView === 'series' && (
-          <LibraryView
-            heading="TV Shows"
-            initialFilter="series"
-            items={items}
-            collections={collections}
-            uploads={uploads}
-            isAuthenticated={Boolean(user)}
-            onSelect={setSelectedItem}
-            onPlay={(item) => handlePlay(item)}
-            onToggleFavorite={handleToggleFavorite}
-            onOpenUpload={() => setUploadState({ open: true, attachItem: null, attachEpisode: null })}
-            onCreateCollection={handleCreateCollection}
-            onDeleteCollection={handleDeleteCollection}
-            onOpenAuth={() => setAuthOpen(true)}
+            onNavigateLibrary={() => setActiveView('library')}
           />
         )}
 
@@ -789,6 +916,7 @@ export default function App() {
         item={selectedItem}
         collections={collections}
         isAuthenticated={Boolean(user)}
+        allowManage={activeView === 'library'}
         onClose={() => setSelectedItem(null)}
         onPlay={handlePlay}
         onToggleFavorite={handleToggleFavorite}
@@ -822,7 +950,10 @@ export default function App() {
           onSaveProgress={handleSaveProgress}
           onNextEpisode={(ep) => handlePlay(playback.item, ep)}
           onAttachVideo={
-            user && !playback.item.id.startsWith('showcase-') && playback.item.canEdit !== false
+            activeView === 'library' &&
+            user &&
+            !playback.item.id.startsWith('showcase-') &&
+            playback.item.canEdit !== false
               ? () =>
                   setUploadState({
                     open: true,
@@ -842,7 +973,11 @@ export default function App() {
           (i) =>
             !i.id.startsWith('showcase-') &&
             i.canEdit !== false &&
-            (i.mediaType === 'series' || i.mediaType === 'personal'),
+            (i.mediaType === 'series' ||
+              i.mediaType === 'personal' ||
+              i.mediaType === 'anime' ||
+              i.mediaType === 'kids' ||
+              i.mediaType === 'podcast'),
         )}
         onClose={() => setUploadState({ open: false, attachItem: null, attachEpisode: null })}
         onUploaded={async () => {

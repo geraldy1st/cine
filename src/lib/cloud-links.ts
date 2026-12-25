@@ -360,6 +360,6 @@ export function parseCloudStreamLink(rawInput: string): ParsedCloudLink {
     renderMode: 'video',
     originalUrl: trimmed,
     playbackUrl: parsed.toString(),
-    hint: 'Direct HTTPS video link (MP4, WebM, MOV, S3, R2, or WebDAV URL).',
+    hint: 'Direct HTTPS video or podcast audio link (MP4, WebM, MOV, MP3, M4A, S3, R2, or WebDAV URL).',
   };
 }

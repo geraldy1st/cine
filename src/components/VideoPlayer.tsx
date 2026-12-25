@@ -1,9 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
   ArrowLeft,
   Check,
   ExternalLink,
+  Film,
+  Headphones,
   Maximize2,
   Minimize2,
   Pause,
@@ -37,6 +39,15 @@ interface VideoPlayerProps {
 }
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const AUDIO_EXTENSIONS = ['.mp3', '.m4a', '.aac', '.ogg', '.wav', '.opus'];
+
+function isAudioFileSource(url: string | null | undefined, containerFormat?: string | null): boolean {
+  const fmt = (containerFormat || '').toLowerCase().trim();
+  if (['mp3', 'm4a', 'aac', 'ogg', 'wav', 'opus'].includes(fmt)) return true;
+  if (!url) return false;
+  const cleanUrl = url.split('?')[0]?.split('#')[0]?.toLowerCase() ?? '';
+  return AUDIO_EXTENSIONS.some((ext) => cleanUrl.endsWith(ext));
+}
 
 export function VideoPlayer({
   item,
@@ -56,6 +67,7 @@ export function VideoPlayer({
 }: VideoPlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const hideTimerRef = useRef<number | null>(null);
   const lastSavedRef = useRef<number>(0);
@@ -65,7 +77,17 @@ export function VideoPlayer({
   const fallbackDuration = (episode?.runtimeMinutes ?? item.runtimeMinutes ?? 120) * 60;
   const initialPosition = episode?.progress?.positionSeconds ?? item.progress?.positionSeconds ?? 0;
 
-  const subtitleTracks = React.useMemo(
+  const isAudioFile = useMemo(
+    () =>
+      isAudioFileSource(streamUrl, episode?.containerFormat || item.containerFormat) ||
+      isAudioFileSource(originalUrl),
+    [streamUrl, originalUrl, episode?.containerFormat, item.containerFormat],
+  );
+
+  const [audioOnlyMode, setAudioOnlyMode] = useState<boolean>(isAudioFile);
+  const resumePositionRef = useRef<number>(initialPosition > 5 ? initialPosition : 0);
+
+  const subtitleTracks = useMemo(
     () =>
       (item.tracks ?? []).filter(
         (t) =>
@@ -75,7 +97,7 @@ export function VideoPlayer({
     [item.tracks, episode],
   );
 
-  const initialSubtitleLang = React.useMemo(() => {
+  const initialSubtitleLang = useMemo(() => {
     if (defaultSubtitleLang && defaultSubtitleLang !== 'off') {
       const preferred = subtitleTracks.find(
         (t) => t.language.toLowerCase() === defaultSubtitleLang.toLowerCase(),
@@ -100,29 +122,58 @@ export function VideoPlayer({
   const [nextCountdown, setNextCountdown] = useState<number | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
 
+  const playingRef = useRef(playing);
+  const speedRef = useRef(speed);
+  useEffect(() => {
+    playingRef.current = playing;
+  }, [playing]);
+  useEffect(() => {
+    speedRef.current = speed;
+  }, [speed]);
+
+  useEffect(() => {
+    resumePositionRef.current = initialPosition > 5 ? initialPosition : 0;
+    setCurrentTime(initialPosition > 5 ? initialPosition : 0);
+    setDuration(fallbackDuration);
+    setAudioOnlyMode(isAudioFile);
+    setNextCountdown(null);
+    setPlaying(true);
+  }, [item.id, episode?.id, streamUrl, initialPosition, fallbackDuration, isAudioFile]);
+
   useEffect(() => {
     setSubtitleLang(initialSubtitleLang);
   }, [initialSubtitleLang]);
 
-  // Locate current season number and next episode for auto-advance
   const episodeSeasonNumber = episode
     ? item.seasons?.find((s) => s.id === episode.seasonId)?.seasonNumber ?? 1
     : null;
 
-  const nextEpisode = (() => {
-    if (!episode || !item.seasons) return null;
+  const { previousEpisode, nextEpisode } = useMemo(() => {
+    if (!episode || !item.seasons) return { previousEpisode: null, nextEpisode: null };
     const allEps = item.seasons.flatMap((s) => s.episodes);
     const idx = allEps.findIndex((e) => e.id === episode.id);
-    return idx >= 0 && idx < allEps.length - 1 ? allEps[idx + 1] : null;
-  })();
+    return {
+      previousEpisode: idx > 0 ? allEps[idx - 1] ?? null : null,
+      nextEpisode: idx >= 0 && idx < allEps.length - 1 ? allEps[idx + 1] ?? null : null,
+    };
+  }, [episode, item.seasons]);
+
+  const getActiveMedia = useCallback((): HTMLMediaElement | null => {
+    return audioOnlyMode ? audioRef.current : videoRef.current;
+  }, [audioOnlyMode]);
 
   const resetHideTimer = useCallback(() => {
     setControlsVisible(true);
     if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+    if (audioOnlyMode) return;
     hideTimerRef.current = window.setTimeout(() => {
       if (playing && !showSpeedMenu && !showSubtitleMenu) setControlsVisible(false);
     }, 3200);
-  }, [playing, showSpeedMenu, showSubtitleMenu]);
+  }, [audioOnlyMode, playing, showSpeedMenu, showSubtitleMenu]);
+
+  useEffect(() => {
+    if (audioOnlyMode) setControlsVisible(true);
+  }, [audioOnlyMode]);
 
   const applySubtitleSelection = useCallback((lang: string) => {
     const video = videoRef.current;
@@ -139,10 +190,29 @@ export function VideoPlayer({
     applySubtitleSelection(subtitleLang);
   }, [subtitleLang, subtitleTracks, applySubtitleSelection]);
 
-  // Attach real HLS or progressive media stream
+  const updateMediaSessionPosition = useCallback(
+    (pos: number, durValue: number) => {
+      if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+      if (typeof navigator.mediaSession.setPositionState !== 'function') return;
+      const validDur = Number.isFinite(durValue) && durValue > 0 ? durValue : duration;
+      if (!Number.isFinite(validDur) || validDur <= 0) return;
+      try {
+        navigator.mediaSession.setPositionState({
+          duration: validDur,
+          playbackRate: speedRef.current,
+          position: Math.max(0, Math.min(validDur, pos)),
+        });
+      } catch {
+        // Some browsers reject position updates during initial buffering
+      }
+    },
+    [duration],
+  );
+
+  // Attach real HLS or progressive stream to <audio> (screen-off mode) or <video>
   useEffect(() => {
-    const video = videoRef.current;
-    if (isPreview || !video || !streamUrl) return;
+    const mediaEl = audioOnlyMode ? audioRef.current : videoRef.current;
+    if (isPreview || isEmbed || !mediaEl || !streamUrl) return;
     setStreamError(null);
 
     if (hlsRef.current) {
@@ -150,18 +220,23 @@ export function VideoPlayer({
       hlsRef.current = null;
     }
 
+    const seekStart = resumePositionRef.current;
     const isHls = streamMode === 'hls' || streamUrl.toLowerCase().includes('.m3u8');
+
     if (isHls && Hls.isSupported()) {
       const hls = new Hls({ enableWorker: true });
       hlsRef.current = hls;
       hls.loadSource(streamUrl);
-      hls.attachMedia(video);
+      hls.attachMedia(mediaEl);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        if (initialPosition > 5 && initialPosition < (video.duration || fallbackDuration) - 10) {
-          video.currentTime = initialPosition;
+        const targetDur = mediaEl.duration || fallbackDuration;
+        if (seekStart > 5 && seekStart < targetDur - 10) {
+          mediaEl.currentTime = seekStart;
         }
-        video.playbackRate = speed;
-        video.play().catch(() => setPlaying(false));
+        mediaEl.playbackRate = speedRef.current;
+        if (playingRef.current) {
+          mediaEl.play().catch(() => setPlaying(false));
+        }
       });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (data.fatal) {
@@ -169,18 +244,31 @@ export function VideoPlayer({
         }
       });
     } else {
-      video.src = streamUrl;
-      video.onloadedmetadata = () => {
-        setDuration(video.duration || fallbackDuration);
-        if (initialPosition > 5 && initialPosition < video.duration - 10) {
-          video.currentTime = initialPosition;
+      mediaEl.src = streamUrl;
+      mediaEl.onloadedmetadata = () => {
+        const resolvedDur =
+          Number.isFinite(mediaEl.duration) && mediaEl.duration > 0
+            ? mediaEl.duration
+            : fallbackDuration;
+        setDuration(resolvedDur);
+        if (seekStart > 5 && seekStart < resolvedDur - 10) {
+          mediaEl.currentTime = seekStart;
         }
-        video.playbackRate = speed;
-        applySubtitleSelection(subtitleLang);
-        video.play().catch(() => setPlaying(false));
+        mediaEl.playbackRate = speedRef.current;
+        if (!audioOnlyMode) {
+          applySubtitleSelection(subtitleLang);
+        }
+        updateMediaSessionPosition(mediaEl.currentTime, resolvedDur);
+        if (playingRef.current) {
+          mediaEl.play().catch(() => setPlaying(false));
+        }
       };
-      video.onerror = () => {
-        setStreamError('This browser could not decode the selected video file or URL (MKV may require MP4/WebM or HLS).');
+      mediaEl.onerror = () => {
+        setStreamError(
+          audioOnlyMode
+            ? 'This browser could not play this file in Screen-Off Audio mode.'
+            : 'This browser could not decode the selected file or URL (MKV may require MP4/WebM or HLS).',
+        );
       };
     }
 
@@ -189,10 +277,23 @@ export function VideoPlayer({
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
+      mediaEl.pause();
+      mediaEl.removeAttribute('src');
+      mediaEl.load();
     };
-  }, [streamUrl, streamMode, isPreview]);
+  }, [
+    streamUrl,
+    streamMode,
+    isPreview,
+    isEmbed,
+    audioOnlyMode,
+    fallbackDuration,
+    applySubtitleSelection,
+    subtitleLang,
+    updateMediaSessionPosition,
+  ]);
 
-  // Simulated smooth playback timer only when in honest Preview mode
+  // Simulated smooth playback timer only when in Preview mode
   useEffect(() => {
     if (!isPreview || !playing) return;
     const interval = window.setInterval(() => {
@@ -213,14 +314,15 @@ export function VideoPlayer({
     return () => window.clearInterval(interval);
   }, [isPreview, playing, speed, duration, nextEpisode, autoplayNext, onSaveProgress]);
 
-  // Sync volume & speed onto real video element
+  // Sync volume & speed onto active media element
   useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
-    video.volume = muted ? 0 : volume;
-    video.muted = muted;
-    video.playbackRate = speed;
-  }, [volume, muted, speed]);
+    const mediaEl = getActiveMedia();
+    if (!mediaEl) return;
+    mediaEl.volume = muted ? 0 : volume;
+    mediaEl.muted = muted;
+    mediaEl.playbackRate = speed;
+    updateMediaSessionPosition(mediaEl.currentTime, mediaEl.duration || duration);
+  }, [volume, muted, speed, getActiveMedia, duration, updateMediaSessionPosition]);
 
   // Next-episode countdown
   useEffect(() => {
@@ -240,30 +342,49 @@ export function VideoPlayer({
       resetHideTimer();
       return;
     }
-    const video = videoRef.current;
-    if (!video) return;
-    if (video.paused) {
-      video.play().catch(() => {});
+    const mediaEl = getActiveMedia();
+    if (!mediaEl) return;
+    if (mediaEl.paused) {
+      mediaEl.play().catch(() => {});
       setPlaying(true);
     } else {
-      video.pause();
+      mediaEl.pause();
       setPlaying(false);
-      onSaveProgress(video.currentTime, video.duration || duration);
+      onSaveProgress(mediaEl.currentTime, mediaEl.duration || duration);
     }
     resetHideTimer();
-  }, [isPreview, resetHideTimer, onSaveProgress, duration]);
+  }, [isPreview, getActiveMedia, resetHideTimer, onSaveProgress, duration]);
 
   const seek = useCallback(
     (targetSeconds: number) => {
       const clamped = Math.max(0, Math.min(duration, targetSeconds));
+      resumePositionRef.current = clamped;
       setCurrentTime(clamped);
-      if (videoRef.current && !isPreview) {
-        videoRef.current.currentTime = clamped;
+      const mediaEl = getActiveMedia();
+      if (mediaEl && !isPreview) {
+        mediaEl.currentTime = clamped;
+        updateMediaSessionPosition(clamped, mediaEl.duration || duration);
       }
       resetHideTimer();
     },
-    [duration, isPreview, resetHideTimer],
+    [duration, isPreview, getActiveMedia, resetHideTimer, updateMediaSessionPosition],
   );
+
+  const toggleAudioBackgroundMode = useCallback(() => {
+    if (isPreview || isEmbed || isAudioFile) return;
+    const mediaEl = getActiveMedia();
+    if (mediaEl) {
+      resumePositionRef.current = mediaEl.currentTime || currentTime;
+      if (!mediaEl.paused) {
+        playingRef.current = true;
+      }
+    } else {
+      resumePositionRef.current = currentTime;
+    }
+    setShowSpeedMenu(false);
+    setShowSubtitleMenu(false);
+    setAudioOnlyMode((prev) => !prev);
+  }, [isPreview, isEmbed, isAudioFile, getActiveMedia, currentTime]);
 
   const toggleFullscreen = useCallback(() => {
     if (!document.fullscreenElement) {
@@ -275,7 +396,7 @@ export function VideoPlayer({
 
   const togglePiP = useCallback(async () => {
     const video = videoRef.current;
-    if (!video || !document.pictureInPictureEnabled) return;
+    if (!video || audioOnlyMode || !document.pictureInPictureEnabled) return;
     try {
       if (document.pictureInPictureElement) {
         await document.exitPictureInPicture();
@@ -285,13 +406,161 @@ export function VideoPlayer({
     } catch {
       // Ignore unsupported PiP errors
     }
-  }, []);
+  }, [audioOnlyMode]);
 
   useEffect(() => {
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', onFs);
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
+
+  // Wire OS lock-screen / Bluetooth Media Session controls
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    if (isPreview || isEmbed || !streamUrl) return;
+
+    const rawArtwork = episode?.stillUrl || item.posterUrl || item.backdropUrl || '';
+    let resolvedArtwork = '';
+    if (rawArtwork) {
+      try {
+        resolvedArtwork = new URL(rawArtwork, window.location.origin).href;
+      } catch {
+        resolvedArtwork = rawArtwork;
+      }
+    }
+
+    if (typeof window.MediaMetadata === 'function') {
+      try {
+        navigator.mediaSession.metadata = new window.MediaMetadata({
+          title: episode ? episode.title : item.title,
+          artist: episode
+            ? item.title
+            : item.mediaType === 'podcast'
+              ? 'Podcast'
+              : 'CINEVAULT',
+          album:
+            episode && episodeSeasonNumber
+              ? `${item.title} · Season ${episodeSeasonNumber}`
+              : item.title,
+          artwork: resolvedArtwork ? [{ src: resolvedArtwork, sizes: '512x512' }] : [],
+        });
+      } catch {
+        // Ignore MediaMetadata errors on older browsers
+      }
+    }
+
+    const actions: Array<[MediaSessionAction, MediaSessionActionHandler]> = [
+      [
+        'play',
+        () => {
+          const el = getActiveMedia();
+          if (el) {
+            el.play().catch(() => {});
+            setPlaying(true);
+          }
+        },
+      ],
+      [
+        'pause',
+        () => {
+          const el = getActiveMedia();
+          if (el) {
+            el.pause();
+            setPlaying(false);
+            onSaveProgress(el.currentTime, el.duration || duration);
+          }
+        },
+      ],
+      [
+        'seekbackward',
+        (details) => {
+          const el = getActiveMedia();
+          const cur = el ? el.currentTime : currentTime;
+          seek(cur - (details.seekOffset ?? 15));
+        },
+      ],
+      [
+        'seekforward',
+        (details) => {
+          const el = getActiveMedia();
+          const cur = el ? el.currentTime : currentTime;
+          seek(cur + (details.seekOffset ?? 15));
+        },
+      ],
+      [
+        'seekto',
+        (details) => {
+          if (typeof details.seekTime === 'number') {
+            seek(details.seekTime);
+          }
+        },
+      ],
+      [
+        'previoustrack',
+        () => {
+          if (previousEpisode && onNextEpisode) {
+            onNextEpisode(previousEpisode);
+          } else {
+            seek(0);
+          }
+        },
+      ],
+      [
+        'nexttrack',
+        () => {
+          if (nextEpisode && onNextEpisode) {
+            onNextEpisode(nextEpisode);
+          }
+        },
+      ],
+    ];
+
+    for (const [action, handler] of actions) {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
+      } catch {
+        // Ignore unsupported action names
+      }
+    }
+
+    return () => {
+      for (const [action] of actions) {
+        try {
+          navigator.mediaSession.setActionHandler(action, null);
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    };
+  }, [
+    isPreview,
+    isEmbed,
+    streamUrl,
+    item.title,
+    item.mediaType,
+    item.posterUrl,
+    item.backdropUrl,
+    episode,
+    episodeSeasonNumber,
+    getActiveMedia,
+    onSaveProgress,
+    duration,
+    seek,
+    currentTime,
+    previousEpisode,
+    nextEpisode,
+    onNextEpisode,
+  ]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    if (isPreview || isEmbed) return;
+    try {
+      navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
+    } catch {
+      // Ignore unsupported playbackState
+    }
+  }, [playing, isPreview, isEmbed]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -324,9 +593,10 @@ export function VideoPlayer({
           setMuted((m) => !m);
           break;
         case 'f':
-          toggleFullscreen();
+          if (!audioOnlyMode) toggleFullscreen();
           break;
         case 'c': {
+          if (audioOnlyMode) break;
           const cycle = ['off', ...subtitleTracks.map((t) => t.language)];
           if (cycle.length > 1) {
             const curIdx = cycle.findIndex((c) => c.toLowerCase() === subtitleLang.toLowerCase());
@@ -347,11 +617,25 @@ export function VideoPlayer({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [togglePlay, seek, currentTime, duration, toggleFullscreen, onSaveProgress, onClose, subtitleLang, subtitleTracks]);
+  }, [
+    togglePlay,
+    seek,
+    currentTime,
+    duration,
+    toggleFullscreen,
+    onSaveProgress,
+    onClose,
+    subtitleLang,
+    subtitleTracks,
+    audioOnlyMode,
+  ]);
 
   const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const stageArtwork = episode?.stillUrl || item.posterUrl || item.backdropUrl || '';
+  const skipStepSeconds = item.mediaType === 'podcast' || audioOnlyMode ? 15 : 10;
 
   if (isEmbed && streamUrl) {
+    const isYouTubeEmbed = providerLabel?.toLowerCase() === 'youtube';
     return (
       <div
         ref={containerRef}
@@ -388,7 +672,7 @@ export function VideoPlayer({
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/18 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
             >
               <Check className="w-3.5 h-3.5" />
-              Mark Watched
+              Mark {item.mediaType === 'podcast' ? 'Listened' : 'Watched'}
             </button>
             {nextEpisode && onNextEpisode && (
               <button
@@ -433,11 +717,13 @@ export function VideoPlayer({
           />
         </div>
 
-        {streamHint && (
-          <div className="px-5 py-2 bg-[#09090B] border-t border-white/8 text-[11px] text-[#A1A1AA] flex items-center justify-between gap-4 shrink-0">
-            <span className="truncate">{streamHint}</span>
-            <span className="hidden sm:inline text-[#71717A] whitespace-nowrap">
-              If video stays blank, check file sharing permissions or click Open Source.
+        {(streamHint || isYouTubeEmbed || item.mediaType === 'podcast') && (
+          <div className="px-5 py-2.5 bg-[#09090B] border-t border-white/8 text-[11px] text-[#A1A1AA] flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <span className="truncate">{streamHint || 'External embedded player'}</span>
+            <span className="text-[#A1A1AA]">
+              {isYouTubeEmbed
+                ? 'YouTube embeds pause when a mobile screen locks. Upload MP3/MP4 or link Dropbox, pCloud, kDrive, or HLS for screen-off playback.'
+                : 'If playback stays blank, check file sharing permissions or click Open Source.'}
             </span>
           </div>
         )}
@@ -449,12 +735,12 @@ export function VideoPlayer({
     <div
       ref={containerRef}
       onMouseMove={resetHideTimer}
-      className="fixed inset-0 z-[60] bg-black flex items-center justify-center select-none overflow-hidden"
+      className="fixed inset-0 z-[60] bg-[#09090B] flex items-center justify-center select-none overflow-hidden"
       role="dialog"
       aria-modal="true"
       aria-label={`Playing ${item.title}`}
     >
-      {/* Video or Preview Canvas */}
+      {/* Preview / Audio Stage / Video Canvas */}
       {isPreview ? (
         <div
           className="relative w-full h-full flex items-center justify-center cursor-pointer"
@@ -470,17 +756,21 @@ export function VideoPlayer({
               }`}
             />
           )}
-          <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/30 to-black/55" />
+          <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/45 to-black/60" />
           <div className="relative z-10 text-center px-6 max-w-lg">
             <p className="font-mono text-xs tracking-wider text-[#F4F4F5]/75 mb-2 uppercase">
-              Preview Player · No Video File Attached
+              {item.mediaType === 'podcast'
+                ? 'Podcast Preview · No Audio Attached'
+                : 'Preview Player · No Video File Attached'}
             </p>
             <h2 className="font-display text-2xl sm:text-3xl font-bold text-white">
               {item.title}
               {episode ? ` · E${episode.episodeNumber}` : ''}
             </h2>
             <p className="mt-2 text-sm text-[#D4D4D8]">
-              Attach an MP4/WebM/HLS file to this title to stream directly with hardware decoding and HTTP Range seeking.
+              {item.mediaType === 'podcast'
+                ? 'Attach an MP3, M4A, MP4, or HLS audio stream to listen with your phone screen turned off and lock-screen controls.'
+                : 'Attach an MP4/WebM/HLS file to stream directly with HTTP Range seeking and Screen-Off Audio support.'}
             </p>
             {onAttachVideo && (
               <button
@@ -493,7 +783,90 @@ export function VideoPlayer({
                 className="mt-5 inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#F4F4F5] hover:bg-white text-[#09090B] text-sm font-semibold transition-colors cursor-pointer"
               >
                 <Upload className="w-4 h-4" />
-                Attach Video File
+                {item.mediaType === 'podcast' ? 'Attach Audio or Video' : 'Attach Video File'}
+              </button>
+            )}
+          </div>
+        </div>
+      ) : audioOnlyMode ? (
+        <div className="relative w-full h-full flex flex-col items-center justify-center px-6 pb-28 pt-16 overflow-y-auto">
+          {stageArtwork && (
+            <img
+              src={stageArtwork}
+              alt=""
+              aria-hidden="true"
+              referrerPolicy="no-referrer"
+              className="absolute inset-0 w-full h-full object-cover opacity-20 blur-3xl scale-110 pointer-events-none"
+            />
+          )}
+          <div className="absolute inset-0 bg-gradient-to-b from-[#09090B]/70 via-[#09090B]/80 to-[#09090B] pointer-events-none" />
+
+          <audio
+            ref={audioRef}
+            playsInline
+            preload="auto"
+            onPlay={() => setPlaying(true)}
+            onPause={() => setPlaying(false)}
+            onTimeUpdate={(e) => {
+              const el = e.currentTarget;
+              resumePositionRef.current = el.currentTime;
+              setCurrentTime(el.currentTime);
+              updateMediaSessionPosition(el.currentTime, el.duration || duration);
+              if (Math.abs(el.currentTime - lastSavedRef.current) >= 10) {
+                lastSavedRef.current = el.currentTime;
+                onSaveProgress(el.currentTime, el.duration || duration);
+              }
+            }}
+            onEnded={() => {
+              setPlaying(false);
+              onSaveProgress(duration, duration);
+              if (nextEpisode && autoplayNext) setNextCountdown(8);
+            }}
+          />
+
+          <div className="relative z-10 w-full max-w-md flex flex-col items-center text-center">
+            <div className="w-48 h-48 sm:w-64 sm:h-64 rounded-2xl overflow-hidden bg-[#121215] border border-white/15 shadow-2xl">
+              {stageArtwork ? (
+                <img
+                  src={stageArtwork}
+                  alt={item.title}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <div className="w-full h-full flex items-center justify-center bg-[#18181C]">
+                  <Headphones className="w-16 h-16 text-[#A1A1AA]" />
+                </div>
+              )}
+            </div>
+
+            <div className="mt-6 flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-emerald-400">
+              <Headphones className="w-3.5 h-3.5" />
+              <span>Screen-Off Audio Mode · Lock-Screen Active</span>
+            </div>
+
+            <h2 className="mt-2 font-display text-xl sm:text-2xl font-bold text-white leading-tight line-clamp-2">
+              {episode ? episode.title : item.title}
+            </h2>
+            <p className="mt-1 text-sm text-[#A1A1AA]">
+              {episode
+                ? `${item.title} · S${episodeSeasonNumber} E${episode.episodeNumber}`
+                : item.mediaType === 'podcast'
+                  ? 'Podcast Episode'
+                  : 'Background Audio Playback'}
+            </p>
+            <p className="mt-3 text-xs text-[#71717A] max-w-sm">
+              You can lock your phone screen or switch apps—playback continues in the background with lock-screen controls.
+            </p>
+
+            {!isAudioFile && (
+              <button
+                type="button"
+                onClick={toggleAudioBackgroundMode}
+                className="mt-4 inline-flex items-center gap-2 min-h-[40px] px-4 py-2 rounded-lg bg-white/10 hover:bg-white/16 border border-white/12 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Film className="w-3.5 h-3.5" />
+                Switch Back to Video
               </button>
             )}
           </div>
@@ -504,9 +877,13 @@ export function VideoPlayer({
           className="w-full h-full object-contain bg-black cursor-pointer"
           playsInline
           onClick={togglePlay}
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
           onTimeUpdate={(e) => {
             const v = e.currentTarget;
+            resumePositionRef.current = v.currentTime;
             setCurrentTime(v.currentTime);
+            updateMediaSessionPosition(v.currentTime, v.duration || duration);
             if (Math.abs(v.currentTime - lastSavedRef.current) >= 10) {
               lastSavedRef.current = v.currentTime;
               onSaveProgress(v.currentTime, v.duration || duration);
@@ -573,8 +950,8 @@ export function VideoPlayer({
 
       {/* Top Overlay Bar */}
       <div
-        className={`absolute top-0 left-0 right-0 z-20 flex items-center justify-between gap-4 px-5 py-4 bg-gradient-to-b from-black/85 to-transparent transition-opacity duration-200 ${
-          controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+        className={`absolute top-0 left-0 right-0 z-20 flex items-center justify-between gap-3 px-4 sm:px-5 py-4 bg-gradient-to-b from-black/85 to-transparent transition-opacity duration-200 ${
+          controlsVisible || audioOnlyMode ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       >
         <button
@@ -583,24 +960,59 @@ export function VideoPlayer({
             onSaveProgress(currentTime, duration);
             onClose();
           }}
-          className="flex items-center gap-2 text-sm font-medium text-white hover:text-[#E4E4E7] transition-colors cursor-pointer"
+          className="flex items-center gap-2 min-h-[40px] text-sm font-medium text-white hover:text-[#E4E4E7] transition-colors cursor-pointer min-w-0"
         >
-          <ArrowLeft className="w-5 h-5" />
-          <span className="truncate max-w-[260px] sm:max-w-md">
+          <ArrowLeft className="w-5 h-5 shrink-0" />
+          <span className="truncate max-w-[200px] sm:max-w-md">
             {item.title}
             {episode ? ` — S${episodeSeasonNumber} · E${episode.episodeNumber}: ${episode.title}` : ''}
           </span>
         </button>
 
-        <span className="font-mono text-xs text-[#D4D4D8] uppercase hidden sm:inline">
-          {providerLabel || (streamMode === 'hls' ? 'HLS Adaptive' : streamMode === 'dash' ? 'MPEG-DASH' : isPreview ? 'Preview' : 'Direct Stream')}
-        </span>
+        <div className="flex items-center gap-2.5 shrink-0">
+          {!isPreview && !isAudioFile && (
+            <button
+              type="button"
+              onClick={toggleAudioBackgroundMode}
+              title="Switch to audio stream so playback continues when mobile screen turns off"
+              className={`inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                audioOnlyMode
+                  ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-300'
+                  : 'bg-white/12 hover:bg-white/20 text-white border border-white/10'
+              }`}
+            >
+              {audioOnlyMode ? (
+                <>
+                  <Film className="w-3.5 h-3.5" />
+                  <span>Video Mode</span>
+                </>
+              ) : (
+                <>
+                  <Headphones className="w-3.5 h-3.5" />
+                  <span>Screen-Off Audio</span>
+                </>
+              )}
+            </button>
+          )}
+          <span className="font-mono text-xs text-[#D4D4D8] uppercase hidden md:inline whitespace-nowrap">
+            {providerLabel ||
+              (audioOnlyMode
+                ? 'Background Audio'
+                : streamMode === 'hls'
+                  ? 'HLS Adaptive'
+                  : streamMode === 'dash'
+                    ? 'MPEG-DASH'
+                    : isPreview
+                      ? 'Preview'
+                      : 'Direct Stream')}
+          </span>
+        </div>
       </div>
 
       {/* Bottom Controls */}
       <div
-        className={`absolute bottom-0 left-0 right-0 z-20 px-5 pt-10 pb-5 bg-gradient-to-t from-black/92 via-black/60 to-transparent transition-opacity duration-200 ${
-          controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+        className={`absolute bottom-0 left-0 right-0 z-20 px-4 sm:px-5 pt-10 pb-5 bg-gradient-to-t from-black/92 via-black/60 to-transparent transition-opacity duration-200 ${
+          controlsVisible || audioOnlyMode ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       >
         {/* Scrubbing Bar */}
@@ -609,7 +1021,7 @@ export function VideoPlayer({
             {formatTimecode(currentTime)}
           </span>
           <div className="relative flex-1 flex items-center group/seek">
-            <div className="w-full h-1 group-hover/seek:h-1.5 bg-white/25 rounded-full overflow-hidden transition-all">
+            <div className="w-full h-1.5 group-hover/seek:h-2 bg-white/25 rounded-full overflow-hidden transition-all">
               <div className="h-full bg-[#E11D48]" style={{ width: `${progressPct}%` }} />
             </div>
             <input
@@ -620,7 +1032,7 @@ export function VideoPlayer({
               step={1}
               value={Math.min(duration, currentTime)}
               onChange={(e) => seek(Number(e.target.value))}
-              className="absolute inset-0 w-full h-6 opacity-0 cursor-pointer"
+              className="absolute inset-0 w-full h-7 opacity-0 cursor-pointer"
             />
           </div>
           <span className="font-mono tabular-nums text-xs text-[#A1A1AA] w-14">
@@ -628,31 +1040,33 @@ export function VideoPlayer({
           </span>
         </div>
 
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2 sm:gap-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-1.5 sm:gap-3">
             <button
               type="button"
               onClick={togglePlay}
               aria-label={playing ? 'Pause' : 'Play'}
-              className="p-2 rounded-lg text-white hover:bg-white/12 transition-colors cursor-pointer"
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-white hover:bg-white/12 transition-colors cursor-pointer"
             >
               {playing ? <Pause className="w-5 h-5 fill-current" /> : <Play className="w-5 h-5 fill-current" />}
             </button>
             <button
               type="button"
-              onClick={() => seek(currentTime - 10)}
-              aria-label="Back 10 seconds"
-              className="p-2 rounded-lg text-[#D4D4D8] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+              onClick={() => seek(currentTime - skipStepSeconds)}
+              aria-label={`Back ${skipStepSeconds} seconds`}
+              className="min-w-[40px] min-h-[40px] px-2 flex items-center justify-center gap-1 rounded-lg text-[#D4D4D8] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
             >
               <SkipBack className="w-4 h-4" />
+              {audioOnlyMode && <span className="font-mono text-[10px]">-{skipStepSeconds}s</span>}
             </button>
             <button
               type="button"
-              onClick={() => seek(currentTime + 10)}
-              aria-label="Forward 10 seconds"
-              className="p-2 rounded-lg text-[#D4D4D8] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+              onClick={() => seek(currentTime + skipStepSeconds)}
+              aria-label={`Forward ${skipStepSeconds} seconds`}
+              className="min-w-[40px] min-h-[40px] px-2 flex items-center justify-center gap-1 rounded-lg text-[#D4D4D8] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
             >
               <SkipForward className="w-4 h-4" />
+              {audioOnlyMode && <span className="font-mono text-[10px]">+{skipStepSeconds}s</span>}
             </button>
 
             <div className="flex items-center gap-1.5 ml-1">
@@ -660,7 +1074,7 @@ export function VideoPlayer({
                 type="button"
                 onClick={() => setMuted((m) => !m)}
                 aria-label={muted ? 'Unmute' : 'Mute'}
-                className="p-2 rounded-lg text-[#D4D4D8] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-[#D4D4D8] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
               >
                 {muted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               </button>
@@ -681,78 +1095,80 @@ export function VideoPlayer({
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2">
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowSubtitleMenu((v) => !v);
-                  setShowSpeedMenu(false);
-                }}
-                aria-label="Subtitles"
-                title="Subtitles (C)"
-                className={`flex items-center gap-1 px-2 py-2 rounded-lg transition-colors cursor-pointer ${
-                  subtitleLang !== 'off'
-                    ? 'bg-white/18 text-white'
-                    : 'text-[#D4D4D8] hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <Subtitles className="w-4 h-4" />
-                {subtitleLang !== 'off' && (
-                  <span className="hidden sm:inline font-mono text-[10px] uppercase">
-                    {subtitleLang}
-                  </span>
-                )}
-              </button>
-              {showSubtitleMenu && (
-                <div className="absolute bottom-11 right-0 w-52 rounded-xl bg-[#18181C] border border-white/10 py-1.5 shadow-2xl">
-                  <div className="px-3 py-1 text-[10px] font-mono uppercase tracking-wider text-[#71717A]">
-                    Subtitles
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSubtitleLang('off');
-                      setShowSubtitleMenu(false);
-                    }}
-                    className={`w-full px-3 py-1.5 text-left text-xs flex items-center justify-between transition-colors cursor-pointer ${
-                      subtitleLang === 'off' ? 'text-[#E11D48] bg-white/6' : 'text-[#E4E4E7] hover:bg-white/10'
-                    }`}
-                  >
-                    <span>Off</span>
-                    {subtitleLang === 'off' && <Check className="w-3.5 h-3.5" />}
-                  </button>
-                  {subtitleTracks.map((t) => {
-                    const active = subtitleLang.toLowerCase() === t.language.toLowerCase();
-                    return (
-                      <button
-                        key={t.id}
-                        type="button"
-                        onClick={() => {
-                          setSubtitleLang(t.language);
-                          setShowSubtitleMenu(false);
-                        }}
-                        className={`w-full px-3 py-1.5 text-left text-xs flex items-center justify-between transition-colors cursor-pointer ${
-                          active ? 'text-[#E11D48] bg-white/6' : 'text-[#E4E4E7] hover:bg-white/10'
-                        }`}
-                      >
-                        <span className="truncate">
-                          {t.label}{' '}
-                          <span className="font-mono text-[10px] text-[#71717A] uppercase ml-1">
-                            {t.language}
-                          </span>
-                        </span>
-                        {active && <Check className="w-3.5 h-3.5 shrink-0" />}
-                      </button>
-                    );
-                  })}
-                  {subtitleTracks.length === 0 && (
-                    <p className="px-3 py-2 text-[11px] text-[#71717A] leading-snug border-t border-white/8 mt-1">
-                      No subtitle tracks yet. Add English, French, or Spanish (.vtt / .srt) inside title details.
-                    </p>
+            {!audioOnlyMode && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSubtitleMenu((v) => !v);
+                    setShowSpeedMenu(false);
+                  }}
+                  aria-label="Subtitles"
+                  title="Subtitles (C)"
+                  className={`flex items-center gap-1 px-2 py-2 rounded-lg transition-colors cursor-pointer ${
+                    subtitleLang !== 'off'
+                      ? 'bg-white/18 text-white'
+                      : 'text-[#D4D4D8] hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  <Subtitles className="w-4 h-4" />
+                  {subtitleLang !== 'off' && (
+                    <span className="hidden sm:inline font-mono text-[10px] uppercase">
+                      {subtitleLang}
+                    </span>
                   )}
-                </div>
-              )}
-            </div>
+                </button>
+                {showSubtitleMenu && (
+                  <div className="absolute bottom-11 right-0 w-52 rounded-xl bg-[#18181C] border border-white/10 py-1.5 shadow-2xl">
+                    <div className="px-3 py-1 text-[10px] font-mono uppercase tracking-wider text-[#71717A]">
+                      Subtitles
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSubtitleLang('off');
+                        setShowSubtitleMenu(false);
+                      }}
+                      className={`w-full px-3 py-1.5 text-left text-xs flex items-center justify-between transition-colors cursor-pointer ${
+                        subtitleLang === 'off' ? 'text-[#E11D48] bg-white/6' : 'text-[#E4E4E7] hover:bg-white/10'
+                      }`}
+                    >
+                      <span>Off</span>
+                      {subtitleLang === 'off' && <Check className="w-3.5 h-3.5" />}
+                    </button>
+                    {subtitleTracks.map((t) => {
+                      const active = subtitleLang.toLowerCase() === t.language.toLowerCase();
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => {
+                            setSubtitleLang(t.language);
+                            setShowSubtitleMenu(false);
+                          }}
+                          className={`w-full px-3 py-1.5 text-left text-xs flex items-center justify-between transition-colors cursor-pointer ${
+                            active ? 'text-[#E11D48] bg-white/6' : 'text-[#E4E4E7] hover:bg-white/10'
+                          }`}
+                        >
+                          <span className="truncate">
+                            {t.label}{' '}
+                            <span className="font-mono text-[10px] text-[#71717A] uppercase ml-1">
+                              {t.language}
+                            </span>
+                          </span>
+                          {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                    {subtitleTracks.length === 0 && (
+                      <p className="px-3 py-2 text-[11px] text-[#71717A] leading-snug border-t border-white/8 mt-1">
+                        No subtitle tracks yet. Add English, French, or Spanish (.vtt / .srt) inside title details.
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="relative">
               <button
@@ -761,12 +1177,12 @@ export function VideoPlayer({
                   setShowSpeedMenu((v) => !v);
                   setShowSubtitleMenu(false);
                 }}
-                className="px-2.5 py-1.5 rounded-lg font-mono text-xs text-[#E4E4E7] hover:bg-white/12 transition-colors cursor-pointer"
+                className="min-h-[40px] px-2.5 py-1.5 rounded-lg font-mono text-xs text-[#E4E4E7] hover:bg-white/12 transition-colors cursor-pointer"
               >
                 {speed}×
               </button>
               {showSpeedMenu && (
-                <div className="absolute bottom-10 right-0 w-24 rounded-xl bg-[#18181C] border border-white/10 py-1 shadow-xl">
+                <div className="absolute bottom-11 right-0 w-24 rounded-xl bg-[#18181C] border border-white/10 py-1 shadow-xl">
                   {SPEEDS.map((s) => (
                     <button
                       key={s}
@@ -786,25 +1202,30 @@ export function VideoPlayer({
               )}
             </div>
 
-            {!isPreview && typeof document !== 'undefined' && document.pictureInPictureEnabled && (
+            {!isPreview &&
+              !audioOnlyMode &&
+              typeof document !== 'undefined' &&
+              document.pictureInPictureEnabled && (
+                <button
+                  type="button"
+                  onClick={togglePiP}
+                  aria-label="Picture in Picture"
+                  className="p-2 rounded-lg text-[#D4D4D8] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                >
+                  <PictureInPicture2 className="w-4 h-4" />
+                </button>
+              )}
+
+            {!audioOnlyMode && (
               <button
                 type="button"
-                onClick={togglePiP}
-                aria-label="Picture in Picture"
+                onClick={toggleFullscreen}
+                aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
                 className="p-2 rounded-lg text-[#D4D4D8] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
               >
-                <PictureInPicture2 className="w-4 h-4" />
+                {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
               </button>
             )}
-
-            <button
-              type="button"
-              onClick={toggleFullscreen}
-              aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-              className="p-2 rounded-lg text-[#D4D4D8] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-            >
-              {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-            </button>
           </div>
         </div>
       </div>

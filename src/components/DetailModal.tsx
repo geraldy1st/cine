@@ -6,22 +6,27 @@ import {
   Globe,
   Heart,
   Image as ImageIcon,
+  Loader2,
   Lock,
   Play,
   Plus,
+  Search,
   Subtitles,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import type { CollectionDTO, EpisodeDTO, MediaItemDTO } from '../types/media.ts';
+import type { CollectionDTO, EpisodeDTO, MediaItemDTO, MediaType } from '../types/media.ts';
 import { formatBytes, formatRuntime } from '../data/showcaseCatalog.ts';
 import { parseCloudStreamLink } from '../lib/cloud-links.ts';
+import { authFetch } from '../lib/firebase.ts';
+import type { ImdbCandidateDTO, ImdbMetadataDTO } from '../lib/imdb.ts';
 
 interface DetailModalProps {
   item: MediaItemDTO | null;
   collections: CollectionDTO[];
   isAuthenticated: boolean;
+  allowManage?: boolean;
   onClose: () => void;
   onPlay: (item: MediaItemDTO, episode?: EpisodeDTO | null) => void;
   onToggleFavorite: (item: MediaItemDTO) => void;
@@ -34,7 +39,10 @@ interface DetailModalProps {
     genres: string[];
     resolution: string | null;
     streamUrl?: string | null;
-    mediaType: 'movie' | 'series' | 'personal';
+    posterUrl?: string | null;
+    backdropUrl?: string | null;
+    rating?: string | null;
+    mediaType: MediaType;
     isPublic?: boolean;
   }) => Promise<void>;
   onToggleVisibility: (itemId: string, isPublic: boolean) => Promise<void>;
@@ -71,6 +79,7 @@ export function DetailModal({
   item,
   collections,
   isAuthenticated,
+  allowManage = false,
   onClose,
   onPlay,
   onToggleFavorite,
@@ -112,9 +121,19 @@ export function DetailModal({
   const [editGenres, setEditGenres] = useState('');
   const [editResolution, setEditResolution] = useState('');
   const [editStreamUrl, setEditStreamUrl] = useState('');
-  const [editType, setEditType] = useState<'movie' | 'series' | 'personal'>('movie');
+  const [editPosterUrl, setEditPosterUrl] = useState('');
+  const [editRating, setEditRating] = useState('');
+  const [editType, setEditType] = useState<MediaType>('movie');
   const [editIsPublic, setEditIsPublic] = useState(false);
   const [togglingVisibility, setTogglingVisibility] = useState(false);
+  const [heroImgFailed, setHeroImgFailed] = useState(false);
+
+  // Metadata URL parser inside Edit form
+  const [imdbQuery, setImdbQuery] = useState('');
+  const [imdbLoading, setImdbLoading] = useState(false);
+  const [imdbNotice, setImdbNotice] = useState<string | null>(null);
+  const [imdbCandidates, setImdbCandidates] = useState<ImdbCandidateDTO[]>([]);
+  const [onlyFillMissing, setOnlyFillMissing] = useState(false);
 
   // Episode form
   const [epSeason, setEpSeason] = useState('1');
@@ -146,9 +165,21 @@ export function DetailModal({
     setEditGenres(item.genres.join(', '));
     setEditResolution(item.resolution ?? '');
     setEditStreamUrl(item.storageKey?.startsWith('url:') ? item.storageKey.slice(4) : '');
+    setEditPosterUrl(item.posterUrl ?? item.backdropUrl ?? '');
+    setEditRating(item.rating ?? '');
     setEditType(item.mediaType);
     setEditIsPublic(Boolean(item.isPublic));
+    setHeroImgFailed(false);
+    setImdbQuery('');
+    setImdbLoading(false);
+    setImdbNotice(null);
+    setImdbCandidates([]);
+    setOnlyFillMissing(false);
   }, [item]);
+
+  useEffect(() => {
+    setHeroImgFailed(false);
+  }, [item?.id, item?.backdropUrl, item?.posterUrl]);
 
   useEffect(() => {
     if (!item) return;
@@ -163,6 +194,7 @@ export function DetailModal({
 
   const isShowcase = item.id.startsWith('showcase-');
   const canEdit = isAuthenticated && !isShowcase && item.canEdit !== false;
+  const canManage = canEdit && allowManage;
   const activeSeason = item.seasons?.find((s) => s.seasonNumber === selectedSeasonNum) ?? item.seasons?.[0];
   const progress = item.progress;
   const canResume = Boolean(progress && progress.percentComplete > 1 && progress.percentComplete < 92);
@@ -173,7 +205,12 @@ export function DetailModal({
     item.releaseYear ? String(item.releaseYear) : null,
     item.contentRating ?? null,
     item.genres.length > 0 ? item.genres.join(', ') : null,
-    item.mediaType === 'series' || item.mediaType === 'personal'
+    item.mediaType === 'series' ||
+    ((item.mediaType === 'personal' ||
+      item.mediaType === 'anime' ||
+      item.mediaType === 'kids' ||
+      item.mediaType === 'podcast') &&
+      totalEpisodes > 0)
       ? `${item.seasons?.length ?? 0} Season${(item.seasons?.length ?? 0) === 1 ? '' : 's'} · ${totalEpisodes} Episode${totalEpisodes === 1 ? '' : 's'}`
       : formatRuntime(item.runtimeMinutes) || null,
     item.resolution ?? null,
@@ -186,6 +223,60 @@ export function DetailModal({
       : null,
   ].filter(Boolean);
 
+  const handleFetchImdbForEdit = async (overrideQuery?: string, preserveExistingOverride?: boolean) => {
+    const q = (overrideQuery ?? imdbQuery).trim() || editTitle.trim() || item.title;
+    if (!q) {
+      setEditError('Paste an IMDb, TVMaze, TMDb, Letterboxd, Wikipedia, or AlloCiné URL — or enter a title.');
+      return;
+    }
+    const keepExisting = preserveExistingOverride ?? onlyFillMissing;
+    setEditError(null);
+    setImdbNotice(null);
+    setImdbLoading(true);
+    try {
+      const res = await authFetch('/api/metadata/imdb', {
+        method: 'POST',
+        body: JSON.stringify({ query: q }),
+      });
+      const data = (await res.json()) as {
+        match?: ImdbMetadataDTO | null;
+        candidates?: ImdbCandidateDTO[];
+        error?: string;
+      };
+      if (!res.ok || !data.match) {
+        setImdbCandidates(data.candidates ?? []);
+        setEditError(data.error || 'No matching title details found.');
+        return;
+      }
+      const match = data.match;
+      setImdbCandidates(data.candidates ?? []);
+      if (match.posterUrl && (!keepExisting || !editPosterUrl.trim())) {
+        setEditPosterUrl(match.posterUrl);
+      }
+      if (match.title && (!keepExisting || !editTitle.trim())) setEditTitle(match.title);
+      if (editType === 'movie' || editType === 'series') setEditType(match.mediaType);
+      if (match.overview && (!keepExisting || !editOverview.trim())) setEditOverview(match.overview);
+      if (match.releaseYear && (!keepExisting || !editYear.trim())) setEditYear(String(match.releaseYear));
+      if (match.runtimeMinutes && (!keepExisting || !editRuntime.trim())) setEditRuntime(String(match.runtimeMinutes));
+      if (match.genres.length > 0 && (!keepExisting || !editGenres.trim())) setEditGenres(match.genres.join(', '));
+      if (match.rating && (!keepExisting || !editRating.trim())) setEditRating(match.rating);
+
+      const parts = [
+        match.posterUrl ? 'cover' : null,
+        match.overview ? 'overview' : null,
+        match.releaseYear ? String(match.releaseYear) : null,
+        match.runtimeMinutes ? `${match.runtimeMinutes}m` : null,
+        match.genres.length > 0 ? match.genres.join(', ') : null,
+      ].filter(Boolean);
+      const sourceText = match.sourceLabel ? `${match.sourceLabel}` : 'IMDb';
+      setImdbNotice(`Parsed via ${sourceText} (${match.title}): ${parts.join(' · ')}. Click Save Changes to keep.`);
+    } catch {
+      setEditError('Failed to fetch metadata from that page.');
+    } finally {
+      setImdbLoading(false);
+    }
+  };
+
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanedGenres = editGenres
@@ -196,17 +287,26 @@ export function DetailModal({
       setEditError('Please enter at least one genre.');
       return;
     }
+    const parsedRuntime = editRuntime ? Number.parseInt(editRuntime, 10) : null;
+    if (editType === 'clip' && parsedRuntime !== null && parsedRuntime > 5) {
+      setEditError('Clips must be 5 minutes or shorter.');
+      return;
+    }
     setEditError(null);
     setSaving(true);
     try {
+      const nextPoster = editPosterUrl.trim() || null;
       await onEditMetadata(item.id, {
         title: editTitle.trim() || item.title,
         overview: editOverview.trim(),
         releaseYear: editYear ? Number.parseInt(editYear, 10) : null,
-        runtimeMinutes: editRuntime ? Number.parseInt(editRuntime, 10) : null,
+        runtimeMinutes: parsedRuntime,
         genres: cleanedGenres,
         resolution: editResolution.trim() || null,
         streamUrl: editStreamUrl.trim() || undefined,
+        posterUrl: nextPoster,
+        backdropUrl: nextPoster,
+        rating: editRating.trim() || null,
         mediaType: editType,
         isPublic: editIsPublic,
       });
@@ -289,13 +389,18 @@ export function DetailModal({
 
         {/* Backdrop header */}
         <div className="relative h-64 sm:h-80 md:h-[360px] bg-[#18181C]">
-          {(item.backdropUrl || item.posterUrl) && (
+          {(item.backdropUrl || item.posterUrl) && !heroImgFailed ? (
             <img
               src={item.backdropUrl || item.posterUrl || ''}
               alt={item.title}
               referrerPolicy="no-referrer"
+              onError={() => setHeroImgFailed(true)}
               className="w-full h-full object-cover"
             />
+          ) : (
+            <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#1C1C22] via-[#121216] to-[#0A0A0D]">
+              <ImageIcon className="w-12 h-12 text-[#3F3F46]" />
+            </div>
           )}
           <div className="absolute inset-0 bg-gradient-to-t from-[#101014] via-[#101014]/55 to-transparent" />
           <div className="absolute bottom-0 left-0 right-0 p-6 sm:p-8">
@@ -329,12 +434,13 @@ export function DetailModal({
                 className="flex items-center gap-2 px-6 py-2.5 rounded-lg bg-[#F4F4F5] hover:bg-white text-[#09090B] text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Play className="w-4 h-4 fill-current" />
-                {canResume ? 'Resume Playback' : 'Play'}
+                {canResume ? 'Resume Playback' : item.mediaType === 'podcast' ? 'Listen' : 'Play'}
               </button>
 
               <button
                 type="button"
                 onClick={() => onToggleFavorite(item)}
+                aria-label="Wish List"
                 className={`flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
                   item.isFavorite
                     ? 'bg-[#E11D48] text-white'
@@ -342,10 +448,10 @@ export function DetailModal({
                 }`}
               >
                 <Heart className={`w-4 h-4 ${item.isFavorite ? 'fill-current' : ''}`} />
-                {item.isFavorite ? 'Favorited' : 'Favorite'}
+                {item.isFavorite ? 'In Wish List' : 'Wish List'}
               </button>
 
-              {isAuthenticated && !isShowcase && (
+              {canManage && (
                 <button
                   type="button"
                   onClick={() => setShowCollections((v) => !v)}
@@ -358,28 +464,31 @@ export function DetailModal({
               )}
 
               {canEdit && (
+                <button
+                  type="button"
+                  disabled={togglingVisibility}
+                  onClick={async () => {
+                    setTogglingVisibility(true);
+                    try {
+                      await onToggleVisibility(item.id, !item.isPublic);
+                    } finally {
+                      setTogglingVisibility(false);
+                    }
+                  }}
+                  className={`flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                    item.isPublic
+                      ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-400/30'
+                      : 'bg-white/10 hover:bg-white/18 text-white'
+                  }`}
+                  title={item.isPublic ? 'Click to make Private' : 'Click to make Public'}
+                >
+                  {item.isPublic ? <Globe className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
+                  {item.isPublic ? 'Public' : 'Private'}
+                </button>
+              )}
+
+              {canManage && (
                 <>
-                  <button
-                    type="button"
-                    disabled={togglingVisibility}
-                    onClick={async () => {
-                      setTogglingVisibility(true);
-                      try {
-                        await onToggleVisibility(item.id, !item.isPublic);
-                      } finally {
-                        setTogglingVisibility(false);
-                      }
-                    }}
-                    className={`flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
-                      item.isPublic
-                        ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-400/30'
-                        : 'bg-white/10 hover:bg-white/18 text-white'
-                    }`}
-                    title={item.isPublic ? 'Click to make Private' : 'Click to make Public'}
-                  >
-                    {item.isPublic ? <Globe className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
-                    {item.isPublic ? 'Public' : 'Private'}
-                  </button>
                   <button
                     type="button"
                     onClick={() => onAttachMedia(item)}
@@ -418,12 +527,26 @@ export function DetailModal({
                   <button
                     type="button"
                     onClick={() => setEditing((v) => !v)}
-                    className="p-2.5 rounded-lg bg-white/10 hover:bg-white/18 text-white transition-colors cursor-pointer"
+                    className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-white/10 hover:bg-white/18 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
                     aria-label="Edit metadata"
-                    title="Edit metadata"
+                    title="Edit metadata &amp; parse IMDb URL"
                   >
                     <Edit3 className="w-4 h-4" />
+                    Edit
                   </button>
+                  {(!(item.backdropUrl || item.posterUrl) || heroImgFailed) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditing(true);
+                        void handleFetchImdbForEdit(item.title, true);
+                      }}
+                      className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-[#E11D48] hover:bg-[#F43F5E] text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Search className="w-3.5 h-3.5" />
+                      Restore Cover (IMDb)
+                    </button>
+                  )}
                 </>
               )}
             </div>
@@ -432,7 +555,7 @@ export function DetailModal({
 
         {/* Body */}
         <div className="p-6 sm:p-8 space-y-6">
-          {showCollections && (
+          {canManage && showCollections && (
             <div className="p-4 rounded-xl bg-[#18181C] border border-white/10">
               <p className="text-xs font-medium text-[#A1A1AA] mb-3">Assign to personal collections</p>
               {collections.length === 0 ? (
@@ -462,8 +585,68 @@ export function DetailModal({
             </div>
           )}
 
-          {editing ? (
+          {canManage && editing ? (
             <form onSubmit={handleSaveEdit} className="space-y-4 p-5 rounded-xl bg-[#18181C] border border-white/10">
+              <div className="p-3.5 rounded-xl bg-[#101014] border border-white/10 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-white">Parse URL from IMDb, YouTube or Similar Sites</span>
+                  <span className="text-[11px] text-[#71717A]">IMDb · YouTube · TVMaze · TMDb · Letterboxd · Wikipedia · AlloCiné</span>
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    value={imdbQuery}
+                    onChange={(e) => setImdbQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleFetchImdbForEdit();
+                      }
+                    }}
+                    placeholder={`https://www.imdb.com/title/tt0373732/ (or Letterboxd / TVMaze / TMDb / AlloCiné / "${editTitle || item.title}")`}
+                    className="flex-1 px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-xs text-white focus:outline-none focus:border-[#E11D48]"
+                  />
+                  <button
+                    type="button"
+                    disabled={imdbLoading}
+                    onClick={() => void handleFetchImdbForEdit()}
+                    className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#E11D48] hover:bg-[#F43F5E] text-xs font-semibold text-white transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {imdbLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                    Parse &amp; Fill
+                  </button>
+                </div>
+                <label className="inline-flex items-center gap-2 text-[11px] text-[#A1A1AA] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={onlyFillMissing}
+                    onChange={(e) => setOnlyFillMissing(e.target.checked)}
+                    className="rounded border-white/20 bg-[#18181C] accent-[#E11D48]"
+                  />
+                  Only fill empty fields (keep my existing values)
+                </label>
+                {imdbNotice && <p className="text-[11px] text-emerald-400">{imdbNotice}</p>}
+                {imdbCandidates.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <span className="text-[11px] text-[#71717A]">Matches:</span>
+                    {imdbCandidates.slice(0, 4).map((cand) => (
+                      <button
+                        key={cand.imdbId}
+                        type="button"
+                        disabled={imdbLoading}
+                        onClick={() => {
+                          setImdbQuery(cand.imdbUrl);
+                          void handleFetchImdbForEdit(cand.imdbId);
+                        }}
+                        className="px-2 py-0.5 rounded bg-[#18181C] hover:bg-white/12 border border-white/10 text-[11px] text-[#D4D4D8] cursor-pointer"
+                      >
+                        {cand.title}
+                        {cand.releaseYear ? ` (${cand.releaseYear})` : ''}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs text-[#A1A1AA] mb-1">Title</label>
@@ -478,11 +661,15 @@ export function DetailModal({
                   <label className="block text-xs text-[#A1A1AA] mb-1">Category</label>
                   <select
                     value={editType}
-                    onChange={(e) => setEditType(e.target.value as 'movie' | 'series' | 'personal')}
+                    onChange={(e) => setEditType(e.target.value as MediaType)}
                     className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
                   >
                     <option value="movie">Movie</option>
+                    <option value="clip">Clip (Short ≤ 5 min)</option>
                     <option value="series">TV Show</option>
+                    <option value="anime">Anime</option>
+                    <option value="kids">Kids</option>
+                    <option value="podcast">Podcast</option>
                     <option value="personal">Personal Video</option>
                   </select>
                 </div>
@@ -529,6 +716,29 @@ export function DetailModal({
                   />
                 </div>
                 <div className="sm:col-span-2">
+                  <label className="block text-xs text-[#A1A1AA] mb-1">Cover / Poster Image URL</label>
+                  <div className="flex items-center gap-3">
+                    {editPosterUrl && (
+                      <img
+                        key={editPosterUrl}
+                        src={editPosterUrl}
+                        alt="Cover preview"
+                        referrerPolicy="no-referrer"
+                        className="w-11 h-16 rounded object-cover bg-[#101014] border border-white/10 shrink-0"
+                        onError={(e) => {
+                          (e.currentTarget as HTMLImageElement).style.display = 'none';
+                        }}
+                      />
+                    )}
+                    <input
+                      value={editPosterUrl}
+                      onChange={(e) => setEditPosterUrl(e.target.value)}
+                      placeholder="https://m.media-amazon.com/... (auto-filled by Fetch IMDb)"
+                      className="flex-1 px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white font-mono focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
+                </div>
+                <div className="sm:col-span-2">
                   <label className="block text-xs text-[#A1A1AA] mb-1">Visibility</label>
                   <div className="grid grid-cols-2 gap-2">
                     <button
@@ -559,13 +769,25 @@ export function DetailModal({
                 </div>
               </div>
               <div>
-                <label className="block text-xs text-[#A1A1AA] mb-1">
-                  Cloud Share Link / Stream URL (Google Drive, Dropbox, MEGA, pCloud, OneDrive, HLS, MP4)
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs text-[#A1A1AA]">
+                    Cloud Share Link / Stream URL (YouTube, Vimeo, Google Drive, Dropbox, MEGA, pCloud, HLS, MP4)
+                  </label>
+                  {editStreamUrl.trim() && /youtube\.com|youtu\.be|vimeo\.com/i.test(editStreamUrl) && (
+                    <button
+                      type="button"
+                      disabled={imdbLoading}
+                      onClick={() => void handleFetchImdbForEdit(editStreamUrl.trim(), false)}
+                      className="text-[11px] font-medium text-[#FDA4AF] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {imdbLoading ? 'Fetching info...' : 'Fetch video info'}
+                    </button>
+                  )}
+                </div>
                 <input
                   value={editStreamUrl}
                   onChange={(e) => setEditStreamUrl(e.target.value)}
-                  placeholder="https://drive.google.com/file/d/... or Dropbox / MEGA / pCloud / .m3u8"
+                  placeholder="https://youtube.com/watch?v=... or Drive / Dropbox / MEGA / pCloud / .m3u8"
                   className="w-full px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-sm text-white font-mono focus:outline-none focus:border-[#E11D48]"
                 />
                 {editStreamUrl.trim() && (() => {
@@ -648,7 +870,7 @@ export function DetailModal({
                 <p className="text-sm sm:text-[15px] leading-relaxed text-[#E4E4E7]">
                   {item.overview || 'No description added yet. Edit metadata to add a synopsis.'}
                 </p>
-                {!item.hasPlayableSource && item.mediaType !== 'series' && (
+                {!item.hasPlayableSource && item.mediaType !== 'series' && totalEpisodes === 0 && (
                   <p className="mt-4 text-xs text-[#A1A1AA]">
                     Preview entry · Attach a video file or HTTPS/HLS stream URL to stream directly.
                   </p>
@@ -682,7 +904,7 @@ export function DetailModal({
           )}
 
           {/* Subtitles (English / French / Spanish) */}
-          {canEdit && (
+          {canManage && (
             <div className="pt-4 border-t border-white/8 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
@@ -833,13 +1055,13 @@ export function DetailModal({
             </div>
           )}
 
-          {/* Seasons & Episodes (Parent -> Child for TV Shows & Personal Series) */}
-          {(item.mediaType === 'series' || item.mediaType === 'personal') && (
+          {/* Seasons & Episodes (Parent -> Child for TV Shows, Personal, Anime & Kids Series) */}
+          {(item.mediaType === 'series' || item.mediaType === 'personal' || totalEpisodes > 0) && (
             <div className="pt-4 border-t border-white/8">
               <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
                 <div className="flex items-center gap-2 flex-wrap">
                   <h3 className="font-display text-lg font-bold text-white mr-1">
-                    {item.mediaType === 'personal' ? 'Seasons & Episodes' : 'Seasons & Episodes'}
+                    Seasons & Episodes
                   </h3>
                   {(item.seasons ?? []).map((s) => (
                     <button
@@ -856,7 +1078,7 @@ export function DetailModal({
                     </button>
                   ))}
                 </div>
-                {canEdit && (
+                {canManage && (
                   <button
                     type="button"
                     onClick={() => setShowAddEpisode((v) => !v)}
@@ -868,7 +1090,7 @@ export function DetailModal({
                 )}
               </div>
 
-              {showAddEpisode && (
+              {canManage && showAddEpisode && (
                 <form
                   onSubmit={handleAddEp}
                   className="mb-4 p-4 rounded-xl bg-[#18181C] border border-white/10 grid grid-cols-1 sm:grid-cols-3 gap-3"
@@ -1025,7 +1247,7 @@ export function DetailModal({
                         </div>
                         <p className="text-xs text-[#A1A1AA] line-clamp-2 mt-1">{ep.overview}</p>
                       </div>
-                      {canEdit && (
+                      {canManage && (
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"

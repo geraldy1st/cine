@@ -8,11 +8,13 @@ import {
   Link as LinkIcon,
   Loader2,
   Lock,
+  Search,
   Upload,
   X,
 } from 'lucide-react';
 import { getAuthToken, authFetch } from '../lib/firebase.ts';
 import { parseCloudStreamLink, SUPPORTED_CLOUD_PROVIDERS } from '../lib/cloud-links.ts';
+import type { ImdbCandidateDTO, ImdbMetadataDTO } from '../lib/imdb.ts';
 import type { EpisodeDTO, MediaItemDTO, MediaType } from '../types/media.ts';
 import { formatBytes } from '../data/showcaseCatalog.ts';
 
@@ -29,14 +31,18 @@ const GENRE_PRESETS = [
   'Action',
   'Adventure',
   'Animation',
+  'Anime',
+  'Clip',
   'Comedy',
   'Documentary',
   'Drama',
+  'Family',
   'Fantasy',
   'Horror',
+  'Kids',
+  'Podcast',
   'Sci-Fi',
   'Thriller',
-  'Family',
   'Personal',
 ];
 
@@ -91,14 +97,15 @@ export function UploadModal({
   const [overview, setOverview] = useState('');
   const [releaseYear, setReleaseYear] = useState(String(new Date().getFullYear()));
   const [runtimeMinutes, setRuntimeMinutes] = useState('');
+  const [fileDurationSeconds, setFileDurationSeconds] = useState<number | null>(null);
   const [selectedGenres, setSelectedGenres] = useState<string[]>([]);
   const [customGenres, setCustomGenres] = useState('');
   const [resolution, setResolution] = useState('');
   const [containerFormat, setContainerFormat] = useState('');
   const [streamUrl, setStreamUrl] = useState('');
 
-  // Parent / Child episode mode for TV Shows & Personal videos
-  const [hierarchyMode, setHierarchyMode] = useState<'parent' | 'episode'>('parent');
+  // Standalone / Parent / Child episode mode for TV Shows, Anime, Kids & Personal videos
+  const [hierarchyMode, setHierarchyMode] = useState<'single' | 'parent' | 'episode'>('single');
   const [parentSeriesId, setParentSeriesId] = useState('');
   const [seasonNumber, setSeasonNumber] = useState('1');
   const [episodeNumber, setEpisodeNumber] = useState('1');
@@ -110,11 +117,17 @@ export function UploadModal({
   const [probingFile, setProbingFile] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // IMDb autofill state
+  const [imdbQuery, setImdbQuery] = useState('');
+  const [imdbLoading, setImdbLoading] = useState(false);
+  const [imdbNotice, setImdbNotice] = useState<string | null>(null);
+  const [imdbCandidates, setImdbCandidates] = useState<ImdbCandidateDTO[]>([]);
+  const [imdbRating, setImdbRating] = useState<string | null>(null);
+  const autoFilledLinkRef = useRef<string | null>(null);
+  const [linkAutoFilledNote, setLinkAutoFilledNote] = useState<string | null>(null);
+
   const matchingParents = useMemo(
-    () =>
-      parentCandidates.filter((p) =>
-        mediaType === 'personal' ? p.mediaType === 'personal' : p.mediaType === 'series',
-      ),
+    () => parentCandidates.filter((p) => p.mediaType === mediaType),
     [parentCandidates, mediaType],
   );
 
@@ -151,16 +164,24 @@ export function UploadModal({
     setSelectedGenres([]);
     setCustomGenres('');
     setRuntimeMinutes('');
+    setFileDurationSeconds(null);
     setResolution('');
     setContainerFormat('');
     setStreamUrl('');
     setProbingFile(false);
-    setHierarchyMode('parent');
+    setHierarchyMode('single');
     setSeasonNumber('1');
     setEpisodeNumber('1');
     setEpisodeTitle('');
     setIsPublic(false);
     setProgress(0);
+    setImdbQuery('');
+    setImdbLoading(false);
+    setImdbNotice(null);
+    setImdbCandidates([]);
+    setImdbRating(null);
+    autoFilledLinkRef.current = null;
+    setLinkAutoFilledNote(null);
     if (attachItem) {
       setMediaType(attachItem.mediaType);
     } else {
@@ -201,21 +222,60 @@ export function UploadModal({
         const data = (await res.json()) as {
           thumbnailUrl?: string | null;
           suggestedTitle?: string | null;
+          overview?: string | null;
+          releaseYear?: number | null;
+          genres?: string[];
           durationMinutes?: number | null;
           resolution?: string | null;
         };
+        const isNewLink = autoFilledLinkRef.current !== trimmed;
         if (data.thumbnailUrl) {
           setLinkPreviewUrl(data.thumbnailUrl);
         }
         if (data.suggestedTitle && !attachItem) {
-          setTitle((cur) => (cur.trim() ? cur : data.suggestedTitle ?? ''));
+          setTitle((cur) => (!cur.trim() || isNewLink ? (data.suggestedTitle ?? '') : cur));
+        }
+        if (data.overview && !attachItem) {
+          setOverview((cur) => (!cur.trim() || isNewLink ? (data.overview ?? '') : cur));
+        }
+        if (data.releaseYear && !attachItem) {
+          const currentYearStr = String(new Date().getFullYear());
+          setReleaseYear((cur) =>
+            !cur.trim() || cur === currentYearStr || isNewLink ? String(data.releaseYear) : cur,
+          );
         }
         if (data.durationMinutes) {
           setRuntimeMinutes(String(data.durationMinutes));
+          if ((attachItem?.mediaType ?? mediaType) === 'clip' && data.durationMinutes > 5) {
+            setError('Clips must be 5 minutes (300 seconds) or shorter.');
+          }
         }
         if (data.resolution) {
-          setResolution((cur) => (cur.trim() ? cur : data.resolution ?? ''));
+          setResolution((cur) => (!cur.trim() || isNewLink ? (data.resolution ?? '') : cur));
         }
+        if (Array.isArray(data.genres) && data.genres.length > 0 && !attachItem && !attachEpisode) {
+          const matchedPresets: string[] = [];
+          const extras: string[] = [];
+          for (const g of data.genres) {
+            const preset = GENRE_PRESETS.find((p) => p.toLowerCase() === g.toLowerCase());
+            if (preset) {
+              if (!matchedPresets.includes(preset)) matchedPresets.push(preset);
+            } else {
+              extras.push(g);
+            }
+          }
+          setSelectedGenres((cur) => (cur.length === 0 || isNewLink ? matchedPresets : cur));
+          setCustomGenres((cur) => (!cur.trim() || isNewLink ? extras.join(', ') : cur));
+        }
+        autoFilledLinkRef.current = trimmed;
+        const filled = [
+          data.suggestedTitle ? 'title' : null,
+          data.overview ? 'description' : null,
+          data.releaseYear ? String(data.releaseYear) : null,
+          data.durationMinutes ? `${data.durationMinutes}m` : null,
+          data.genres && data.genres.length > 0 ? data.genres.join(', ') : null,
+        ].filter(Boolean);
+        setLinkAutoFilledNote(filled.length > 0 ? `Auto-filled: ${filled.join(' · ')}` : null);
       } catch {
         // Keep optimistic thumbnail if preview lookup fails
       } finally {
@@ -228,8 +288,19 @@ export function UploadModal({
 
   if (!open) return null;
 
-  const isAddingChildEpisode =
-    !attachItem && !attachEpisode && (mediaType === 'series' || mediaType === 'personal') && hierarchyMode === 'episode';
+  const supportsEpisodes =
+    mediaType === 'series' ||
+    mediaType === 'personal' ||
+    mediaType === 'anime' ||
+    mediaType === 'kids' ||
+    mediaType === 'podcast';
+  const isAddingChildEpisode = !attachItem && !attachEpisode && supportsEpisodes && hierarchyMode === 'episode';
+  const isCreatingParentSeries =
+    !attachItem &&
+    !attachEpisode &&
+    (mediaType === 'series' ||
+      ((mediaType === 'personal' || mediaType === 'anime' || mediaType === 'kids' || mediaType === 'podcast') &&
+        hierarchyMode === 'parent'));
   const requiresGenres = !attachItem && !attachEpisode && !isAddingChildEpisode;
   const resolvedGenres = parseGenreList(selectedGenres, customGenres);
   const activePreviewImage =
@@ -267,10 +338,93 @@ export function UploadModal({
     }
   };
 
+  const applyImdbMatch = (match: ImdbMetadataDTO, usedDirectIdOrUrl: boolean) => {
+    if (match.posterUrl) {
+      setCustomPosterUrl(match.posterUrl);
+    }
+    setTitle((cur) => (!cur.trim() || usedDirectIdOrUrl ? match.title : cur));
+    if (mediaType === 'movie' || mediaType === 'series') {
+      setMediaType(match.mediaType);
+      if (match.mediaType === 'series') {
+        setHierarchyMode('parent');
+      }
+    }
+    if (match.releaseYear) {
+      const currentYearStr = String(new Date().getFullYear());
+      setReleaseYear((cur) => (!cur.trim() || cur === currentYearStr ? String(match.releaseYear) : cur));
+    }
+    if (match.runtimeMinutes) {
+      setRuntimeMinutes((cur) => (cur.trim() ? cur : String(match.runtimeMinutes)));
+    }
+    if (match.overview) {
+      setOverview((cur) => (cur.trim() ? cur : match.overview));
+    }
+    if (match.rating) {
+      setImdbRating(match.rating);
+    }
+    if (match.genres.length > 0 && selectedGenres.length === 0 && !customGenres.trim()) {
+      const matchedPresets: string[] = [];
+      const extras: string[] = [];
+      for (const g of match.genres) {
+        const preset = GENRE_PRESETS.find((p) => p.toLowerCase() === g.toLowerCase());
+        if (preset) {
+          if (!matchedPresets.includes(preset)) matchedPresets.push(preset);
+        } else {
+          extras.push(g);
+        }
+      }
+      setSelectedGenres(matchedPresets);
+      if (extras.length > 0) setCustomGenres(extras.join(', '));
+    }
+    const filledParts = [
+      match.posterUrl ? 'cover' : null,
+      match.overview ? 'synopsis' : null,
+      match.releaseYear ? String(match.releaseYear) : null,
+      match.runtimeMinutes ? `${match.runtimeMinutes}m` : null,
+      match.genres.length > 0 ? match.genres.join(', ') : null,
+    ].filter(Boolean);
+    setImdbNotice(`Filled from IMDb (${match.imdbId}): ${filledParts.join(' · ')}`);
+  };
+
+  const handleFetchImdb = async (overrideQuery?: string) => {
+    const q = (overrideQuery ?? imdbQuery).trim() || title.trim();
+    if (!q) {
+      setError('Enter an IMDb URL (e.g. https://www.imdb.com/title/tt0373732/) or a title first.');
+      return;
+    }
+    setError(null);
+    setImdbNotice(null);
+    setImdbLoading(true);
+    try {
+      const res = await authFetch('/api/metadata/imdb', {
+        method: 'POST',
+        body: JSON.stringify({ query: q }),
+      });
+      const data = (await res.json()) as {
+        match?: ImdbMetadataDTO | null;
+        candidates?: ImdbCandidateDTO[];
+        error?: string;
+      };
+      if (!res.ok || !data.match) {
+        setImdbCandidates(data.candidates ?? []);
+        setError(data.error || 'Could not find matching IMDb details.');
+        return;
+      }
+      setImdbCandidates(data.candidates ?? []);
+      const usedDirect = /tt\d{6,10}|youtube\.com|youtu\.be|^https?:\/\//i.test(q);
+      applyImdbMatch(data.match, usedDirect);
+    } catch {
+      setError('IMDb lookup failed. Please try again.');
+    } finally {
+      setImdbLoading(false);
+    }
+  };
+
   const inspectVideoFile = (selected: File) => {
     setError(null);
     setFile(selected);
     setRuntimeMinutes('');
+    setFileDurationSeconds(null);
     setResolution('');
     setThumbnailDataUrl(null);
     setProbingFile(true);
@@ -281,28 +435,46 @@ export function UploadModal({
     }
 
     const objectUrl = URL.createObjectURL(selected);
-    const video = document.createElement('video');
-    video.preload = 'metadata';
-    video.muted = true;
-    video.src = objectUrl;
-    video.onloadedmetadata = () => {
-      if (Number.isFinite(video.duration) && video.duration > 0) {
-        setRuntimeMinutes(String(Math.max(1, Math.round(video.duration / 60))));
+    const isAudioOnly =
+      selected.type.startsWith('audio/') ||
+      /\.(mp3|m4a|aac|ogg|wav|opus)$/i.test(selected.name);
+    const mediaEl = document.createElement(isAudioOnly ? 'audio' : 'video');
+    mediaEl.preload = 'metadata';
+    mediaEl.muted = true;
+    mediaEl.src = objectUrl;
+    mediaEl.onloadedmetadata = () => {
+      if (Number.isFinite(mediaEl.duration) && mediaEl.duration > 0) {
+        const exactSeconds = Math.ceil(mediaEl.duration);
+        setFileDurationSeconds(exactSeconds);
+        setRuntimeMinutes(String(Math.max(1, Math.round(mediaEl.duration / 60))));
+        if ((attachItem?.mediaType ?? mediaType) === 'clip' && exactSeconds > 300) {
+          setError('Clips must be 5 minutes (300 seconds) or shorter.');
+        }
       }
-      if (video.videoWidth && video.videoHeight) {
-        setResolution(detectResolution(video.videoWidth, video.videoHeight));
+      if (!isAudioOnly && mediaEl instanceof HTMLVideoElement && mediaEl.videoWidth && mediaEl.videoHeight) {
+        setResolution(detectResolution(mediaEl.videoWidth, mediaEl.videoHeight));
+      } else if (isAudioOnly) {
+        setResolution('Audio');
       }
       setProbingFile(false);
-      video.currentTime = Math.min(2, (video.duration || 4) * 0.15);
+      if (isAudioOnly) {
+        URL.revokeObjectURL(objectUrl);
+      } else if (mediaEl instanceof HTMLVideoElement) {
+        mediaEl.currentTime = Math.min(2, (mediaEl.duration || 4) * 0.15);
+      }
     };
-    video.onseeked = () => {
+    mediaEl.onseeked = () => {
+      if (!(mediaEl instanceof HTMLVideoElement)) {
+        URL.revokeObjectURL(objectUrl);
+        return;
+      }
       try {
         const canvas = document.createElement('canvas');
         canvas.width = 640;
-        canvas.height = Math.round((video.videoHeight / Math.max(1, video.videoWidth)) * 640) || 360;
+        canvas.height = Math.round((mediaEl.videoHeight / Math.max(1, mediaEl.videoWidth)) * 640) || 360;
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          ctx.drawImage(mediaEl, 0, 0, canvas.width, canvas.height);
           setThumbnailDataUrl(canvas.toDataURL('image/jpeg', 0.82));
         }
       } catch {
@@ -311,7 +483,7 @@ export function UploadModal({
         URL.revokeObjectURL(objectUrl);
       }
     };
-    video.onerror = () => {
+    mediaEl.onerror = () => {
       setProbingFile(false);
       URL.revokeObjectURL(objectUrl);
     };
@@ -320,18 +492,38 @@ export function UploadModal({
   const handleUploadFile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!file) {
-      setError('Please select or drop a video file first.');
+      setError('Please select or drop a video or podcast file first.');
       return;
     }
+    const kindName =
+      mediaType === 'personal'
+        ? 'Personal'
+        : mediaType === 'anime'
+          ? 'Anime'
+          : mediaType === 'kids'
+            ? 'Kids'
+            : mediaType === 'podcast'
+              ? 'Podcast'
+              : 'TV Show';
     if (isAddingChildEpisode && !parentSeriesId) {
-      setError(
-        `Create a parent ${mediaType === 'personal' ? 'Personal' : 'TV Show'} title first before adding episodes.`,
-      );
+      setError(`Create a parent ${kindName} series first before adding episodes.`);
       return;
     }
     if (requiresGenres && resolvedGenres.length === 0) {
       setError('Please select or enter at least one genre.');
       return;
+    }
+    const effectiveType = attachItem?.mediaType ?? mediaType;
+    if (effectiveType === 'clip') {
+      if (fileDurationSeconds !== null && fileDurationSeconds > 300) {
+        setError('Clips must be 5 minutes (300 seconds) or shorter.');
+        return;
+      }
+      const mins = runtimeMinutes ? Number.parseInt(runtimeMinutes, 10) : 0;
+      if (Number.isFinite(mins) && mins > 5) {
+        setError('Clips must be 5 minutes or shorter.');
+        return;
+      }
     }
     setError(null);
     setUploading(true);
@@ -347,6 +539,7 @@ export function UploadModal({
       formData.append('overview', overview.trim());
       if (releaseYear) formData.append('releaseYear', releaseYear);
       if (runtimeMinutes) formData.append('runtimeMinutes', runtimeMinutes);
+      if (imdbRating) formData.append('rating', imdbRating);
       if (resolvedGenres.length > 0) formData.append('genres', resolvedGenres.join(','));
       if (resolution) formData.append('resolution', resolution);
       if (!attachItem && !attachEpisode && !isAddingChildEpisode) {
@@ -365,7 +558,7 @@ export function UploadModal({
         formData.append('parentSeriesId', parentSeriesId);
         formData.append('seasonNumber', seasonNumber || '1');
         formData.append('episodeNumber', episodeNumber || '1');
-      } else if (mediaType === 'series' || mediaType === 'personal') {
+      } else if (isCreatingParentSeries) {
         formData.append('seasonNumber', seasonNumber || '1');
         formData.append('episodeNumber', episodeNumber || '1');
         if (episodeTitle.trim()) formData.append('episodeTitle', episodeTitle.trim());
@@ -412,15 +605,31 @@ export function UploadModal({
       setError(detected.error || 'Enter a valid cloud share link or direct stream URL.');
       return;
     }
+    const kindName =
+      mediaType === 'personal'
+        ? 'Personal'
+        : mediaType === 'anime'
+          ? 'Anime'
+          : mediaType === 'kids'
+            ? 'Kids'
+            : mediaType === 'podcast'
+              ? 'Podcast'
+              : 'TV Show';
     if (isAddingChildEpisode && !parentSeriesId) {
-      setError(
-        `Create a parent ${mediaType === 'personal' ? 'Personal' : 'TV Show'} title first before adding episodes.`,
-      );
+      setError(`Create a parent ${kindName} series first before adding episodes.`);
       return;
     }
     if (requiresGenres && resolvedGenres.length === 0) {
       setError('Please select or enter at least one genre.');
       return;
+    }
+    const effectiveType = attachItem?.mediaType ?? mediaType;
+    if (effectiveType === 'clip') {
+      const mins = runtimeMinutes ? Number.parseInt(runtimeMinutes, 10) : 0;
+      if (Number.isFinite(mins) && mins > 5) {
+        setError('Clips must be 5 minutes (300 seconds) or shorter.');
+        return;
+      }
     }
 
     setError(null);
@@ -469,23 +678,19 @@ export function UploadModal({
             overview: overview.trim(),
             releaseYear: releaseYear ? Number.parseInt(releaseYear, 10) : null,
             runtimeMinutes: runtimeMinutes ? Number.parseInt(runtimeMinutes, 10) : null,
+            rating: imdbRating,
             genres: resolvedGenres,
             resolution: resolution || null,
             posterUrl: chosenPoster,
             backdropUrl: chosenPoster,
             isPublic,
-            seasonNumber:
-              mediaType === 'series' || mediaType === 'personal'
-                ? Math.max(1, Number.parseInt(seasonNumber, 10) || 1)
-                : undefined,
-            episodeNumber:
-              mediaType === 'series' || mediaType === 'personal'
-                ? Math.max(1, Number.parseInt(episodeNumber, 10) || 1)
-                : undefined,
-            episodeTitle:
-              (mediaType === 'series' || mediaType === 'personal') && episodeTitle.trim()
-                ? episodeTitle.trim()
-                : undefined,
+            seasonNumber: isCreatingParentSeries
+              ? Math.max(1, Number.parseInt(seasonNumber, 10) || 1)
+              : undefined,
+            episodeNumber: isCreatingParentSeries
+              ? Math.max(1, Number.parseInt(episodeNumber, 10) || 1)
+              : undefined,
+            episodeTitle: isCreatingParentSeries && episodeTitle.trim() ? episodeTitle.trim() : undefined,
             containerFormat:
               detected.provider === 'hls'
                 ? 'hls'
@@ -556,6 +761,7 @@ export function UploadModal({
         <div className="w-32 aspect-video rounded-lg overflow-hidden bg-[#101014] border border-white/8 shrink-0 flex items-center justify-center relative">
           {activePreviewImage ? (
             <img
+              key={activePreviewImage}
               src={activePreviewImage}
               alt="Preview thumbnail"
               referrerPolicy="no-referrer"
@@ -572,29 +778,114 @@ export function UploadModal({
         </div>
         <p className="text-[11px] text-[#A1A1AA] leading-relaxed">
           {customPosterUrl
-            ? 'Using your custom uploaded preview image.'
+            ? customPosterUrl.includes('media-amazon.com') || customPosterUrl.includes('tvmaze.com')
+              ? 'Using fetched IMDb cover art (saved permanently with your library).'
+              : 'Using your custom uploaded preview image.'
             : activePreviewImage
               ? tab === 'url'
                 ? 'Automatically fetched from your video link. Upload an image above to override it.'
                 : 'Auto-extracted frame from your video file. Upload an image above to override it.'
               : tab === 'url'
-                ? 'Preview images load automatically for YouTube, Vimeo, kDrive, and Google Drive links—or upload your own JPG, PNG, or WebP.'
-                : 'Upload a custom JPG, PNG, or WebP preview image (or drop a video file to auto-extract a frame).'}
+                ? 'Preview images load automatically for YouTube, Vimeo, kDrive, and Google Drive links—or fetch a cover from IMDb below.'
+                : 'Fetch cover art from IMDb below or upload a custom JPG, PNG, or WebP preview image.'}
         </p>
       </div>
     </div>
   );
 
+  const renderImdbLookupBar = () => {
+    if (attachItem || attachEpisode || isAddingChildEpisode) return null;
+    return (
+      <div className="p-3.5 rounded-xl bg-[#18181C]/80 border border-white/10 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-medium text-[#D4D4D8]">Cover &amp; Metadata URL Parser</span>
+          <span className="text-[11px] text-[#71717A]">IMDb · YouTube · TVMaze · TMDb · Letterboxd · Wikipedia · AlloCiné</span>
+        </div>
+        <div className="flex flex-col sm:flex-row gap-2">
+          <input
+            value={imdbQuery}
+            onChange={(e) => setImdbQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                void handleFetchImdb();
+              }
+            }}
+            placeholder={
+              title.trim()
+                ? `Paste IMDb / TMDb / Letterboxd / TVMaze URL or leave empty to search "${title.trim()}"`
+                : 'https://www.imdb.com/title/tt0373732/ or title'
+            }
+            className="flex-1 px-3 py-2 rounded-lg bg-[#101014] border border-white/10 text-xs text-white focus:outline-none focus:border-[#E11D48]"
+          />
+          <button
+            type="button"
+            disabled={imdbLoading}
+            onClick={() => void handleFetchImdb()}
+            className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/12 hover:bg-white/20 text-xs font-semibold text-white transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+          >
+            {imdbLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+            Parse &amp; Fill
+          </button>
+        </div>
+        {imdbNotice && <p className="text-[11px] text-emerald-400">{imdbNotice}</p>}
+        {imdbCandidates.length > 1 && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            <span className="text-[11px] text-[#71717A]">Other matches:</span>
+            {imdbCandidates.slice(0, 4).map((cand) => (
+              <button
+                key={cand.imdbId}
+                type="button"
+                disabled={imdbLoading}
+                onClick={() => {
+                  setImdbQuery(cand.imdbUrl);
+                  void handleFetchImdb(cand.imdbId);
+                }}
+                className="px-2 py-0.5 rounded bg-[#101014] hover:bg-white/12 border border-white/10 text-[11px] text-[#D4D4D8] cursor-pointer"
+              >
+                {cand.title}
+                {cand.releaseYear ? ` (${cand.releaseYear})` : ''}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const renderParentChildSelector = () => {
-    if (attachItem || attachEpisode || (mediaType !== 'series' && mediaType !== 'personal')) {
+    if (attachItem || attachEpisode || !supportsEpisodes) {
       return null;
     }
-    const kindLabel = mediaType === 'personal' ? 'Personal Series' : 'TV Show';
+    const kindLabel =
+      mediaType === 'personal'
+        ? 'Personal Series'
+        : mediaType === 'anime'
+          ? 'Anime Series'
+          : mediaType === 'kids'
+            ? 'Kids Series'
+            : mediaType === 'podcast'
+              ? 'Podcast Show'
+              : 'TV Show';
+    const allowSingle = mediaType !== 'series';
     return (
       <div className="space-y-3 p-3.5 rounded-xl bg-[#18181C]/70 border border-white/8">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-medium text-[#D4D4D8]">Organization</span>
-          <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[#101014] border border-white/10">
+          <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-[#101014] border border-white/10">
+            {allowSingle && (
+              <button
+                type="button"
+                onClick={() => setHierarchyMode('single')}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors ${
+                  hierarchyMode === 'single'
+                    ? 'bg-white/14 text-white'
+                    : 'text-[#A1A1AA] hover:text-white'
+                }`}
+              >
+                Standalone Movie
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setHierarchyMode('parent')}
@@ -604,7 +895,7 @@ export function UploadModal({
                   : 'text-[#A1A1AA] hover:text-white'
               }`}
             >
-              New Parent {kindLabel}
+              New {kindLabel}
             </button>
             <button
               type="button"
@@ -620,7 +911,7 @@ export function UploadModal({
           </div>
         </div>
 
-        {hierarchyMode === 'parent' ? (
+        {hierarchyMode === 'single' && allowSingle ? null : hierarchyMode === 'parent' ? (
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
             <div>
               <label className="block text-[11px] text-[#A1A1AA] mb-1">First Season #</label>
@@ -654,7 +945,7 @@ export function UploadModal({
           </div>
         ) : matchingParents.length === 0 ? (
           <p className="text-[11px] text-[#FDA4AF]">
-            No parent {kindLabel} exists yet. Create a New Parent {kindLabel} first, then add episodes underneath it.
+            No parent {kindLabel} exists yet. Create a New {kindLabel} first, then add episodes underneath it.
           </p>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
@@ -867,7 +1158,7 @@ export function UploadModal({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".mp4,.webm,.mov,.mkv,video/*"
+                accept=".mp4,.webm,.mov,.mkv,.mp3,.m4a,.aac,.ogg,.wav,.opus,video/*,audio/*"
                 className="hidden"
                 onChange={(e) => {
                   const selected = e.target.files?.[0];
@@ -903,15 +1194,16 @@ export function UploadModal({
               ) : (
                 <>
                   <Upload className="w-7 h-7 text-[#71717A] mx-auto mb-2" />
-                  <p className="text-sm font-medium text-[#E4E4E7]">Drop a video file or click to browse</p>
+                  <p className="text-sm font-medium text-[#E4E4E7]">Drop a video or podcast audio file to browse</p>
                   <p className="text-xs text-[#71717A] mt-1">
-                    MP4, WebM, MOV, MKV · Auto-detects format, duration & thumbnail
+                    MP4, WebM, MOV, MKV, MP3, M4A · Auto-detects format, duration &amp; thumbnail
                   </p>
                 </>
               )}
             </div>
 
             {renderPreviewImageSection()}
+            {renderImdbLookupBar()}
 
             {!attachItem && (
               <div className="space-y-3">
@@ -923,12 +1215,24 @@ export function UploadModal({
                       onChange={(e) => {
                         const next = e.target.value as MediaType;
                         setMediaType(next);
-                        if (next === 'movie') setHierarchyMode('parent');
+                        setHierarchyMode(next === 'series' || next === 'podcast' ? 'parent' : 'single');
+                        if (next === 'clip') {
+                          const mins = runtimeMinutes ? Number.parseInt(runtimeMinutes, 10) : 0;
+                          if ((fileDurationSeconds !== null && fileDurationSeconds > 300) || mins > 5) {
+                            setError('Clips must be 5 minutes (300 seconds) or shorter.');
+                          }
+                        } else {
+                          setError((cur) => (cur && cur.includes('5 minutes') ? null : cur));
+                        }
                       }}
                       className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
                     >
                       <option value="movie">Movie</option>
+                      <option value="clip">Clip (Short ≤ 5 min)</option>
                       <option value="series">TV Show</option>
+                      <option value="anime">Anime</option>
+                      <option value="kids">Kids</option>
+                      <option value="podcast">Podcast</option>
                       <option value="personal">Personal Video</option>
                     </select>
                   </div>
@@ -1004,7 +1308,14 @@ export function UploadModal({
               </button>
               <button
                 type="submit"
-                disabled={uploading || !file || uploadingPoster}
+                disabled={
+                  uploading ||
+                  !file ||
+                  uploadingPoster ||
+                  ((attachItem?.mediaType ?? mediaType) === 'clip' &&
+                    ((fileDurationSeconds !== null && fileDurationSeconds > 300) ||
+                      (runtimeMinutes !== '' && Number.parseInt(runtimeMinutes, 10) > 5)))
+                }
                 className="flex items-center gap-2 px-5 py-2 rounded-lg bg-[#E11D48] hover:bg-[#F43F5E] text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
               >
                 {uploading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -1045,6 +1356,9 @@ export function UploadModal({
                         {runtimeMinutes ? ` · ${runtimeMinutes}m` : fetchingPreview ? ' · Detecting duration...' : ''}
                       </span>
                       <p className="text-[11px] text-emerald-200/80 mt-0.5">{detected.hint}</p>
+                      {linkAutoFilledNote && (
+                        <p className="text-[11px] text-emerald-300 mt-0.5">{linkAutoFilledNote}</p>
+                      )}
                     </div>
                   </div>
                 ) : (
@@ -1061,6 +1375,7 @@ export function UploadModal({
             </div>
 
             {renderPreviewImageSection()}
+            {renderImdbLookupBar()}
 
             {!attachItem && (
               <div className="space-y-3">
@@ -1072,12 +1387,24 @@ export function UploadModal({
                       onChange={(e) => {
                         const next = e.target.value as MediaType;
                         setMediaType(next);
-                        if (next === 'movie') setHierarchyMode('parent');
+                        setHierarchyMode(next === 'series' || next === 'podcast' ? 'parent' : 'single');
+                        if (next === 'clip') {
+                          const mins = runtimeMinutes ? Number.parseInt(runtimeMinutes, 10) : 0;
+                          if (mins > 5) {
+                            setError('Clips must be 5 minutes (300 seconds) or shorter.');
+                          }
+                        } else {
+                          setError((cur) => (cur && cur.includes('5 minutes') ? null : cur));
+                        }
                       }}
                       className="w-full px-3 py-2 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
                     >
                       <option value="movie">Movie</option>
+                      <option value="clip">Clip (Short ≤ 5 min)</option>
                       <option value="series">TV Show</option>
+                      <option value="anime">Anime</option>
+                      <option value="kids">Kids</option>
+                      <option value="podcast">Podcast</option>
                       <option value="personal">Personal Video</option>
                     </select>
                   </div>
@@ -1138,7 +1465,13 @@ export function UploadModal({
               </button>
               <button
                 type="submit"
-                disabled={uploading || uploadingPoster}
+                disabled={
+                  uploading ||
+                  uploadingPoster ||
+                  ((attachItem?.mediaType ?? mediaType) === 'clip' &&
+                    runtimeMinutes !== '' &&
+                    Number.parseInt(runtimeMinutes, 10) > 5)
+                }
                 className="flex items-center gap-2 px-5 py-2 rounded-lg bg-[#F4F4F5] hover:bg-white text-[#09090B] text-xs font-semibold disabled:opacity-50 cursor-pointer"
               >
                 {uploading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}

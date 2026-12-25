@@ -1,7 +1,7 @@
 export type UserRole = 'admin' | 'user';
 export type ServerType = 'plex' | 'jellyfin' | 'emby' | 'webdav' | 's3' | 'local_upload';
 export type ServerStatus = 'connected' | 'error' | 'untested';
-export type MediaType = 'movie' | 'series' | 'personal';
+export type MediaType = 'movie' | 'series' | 'anime' | 'kids' | 'podcast' | 'clip' | 'personal';
 export type MetadataSource = 'manual' | 'plex' | 'jellyfin' | 'emby' | 'webdav' | 's3' | 'upload';
 export type UploadStatus = 'pending' | 'uploading' | 'processing' | 'ready' | 'failed';
 export type PlaybackMode = 'direct' | 'hls' | 'dash' | 'proxy' | 'embed' | 'preview';
@@ -11,6 +11,9 @@ export interface UserPreferences {
   autoplayNextEpisode: boolean;
   defaultPlaybackSpeed: number;
   streamingQuality: 'auto' | '4k' | '1080p' | '720p';
+  seededAnimeKidsTemplates?: boolean;
+  seededPodcastTemplates?: boolean;
+  seededClipTemplates?: boolean;
 }
 
 export interface UserProfile {
@@ -215,4 +218,4 @@ export interface AdminOverviewDTO {
   }>;
 }
 
-export type AppView = 'home' | 'movies' | 'series' | 'library' | 'profile' | 'admin';
+export type AppView = 'home' | 'clips' | 'library' | 'profile' | 'admin';

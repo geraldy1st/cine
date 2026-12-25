@@ -23,6 +23,7 @@ import {
   type UserPreferences,
   type UserRole,
 } from './schema.ts';
+import { ANIME_KIDS_SHOWCASE_ITEMS, CLIP_SHOWCASE_ITEMS, PODCAST_SHOWCASE_ITEMS } from '../data/showcaseCatalog.ts';
 
 export const ADMIN_EMAILS = new Set([
   'geraldy.leondas@gmail.com',
@@ -400,13 +401,250 @@ export async function seedStarterCatalogIfEmpty(userId: string) {
       { collectionId: weekendCollection.id, mediaItemId: harborFog.id, sortOrder: 1 },
       { collectionId: weekendCollection.id, mediaItemId: cobaltDrift.id, sortOrder: 2 },
     ]);
+
+    await seedAnimeKidsTemplatesIfNeeded(userId);
+    await seedPodcastTemplatesIfNeeded(userId);
+    await seedClipTemplatesIfNeeded(userId);
   } catch (error) {
     wrapDbError('seedStarterCatalogIfEmpty', error);
   }
 }
 
+export async function seedAnimeKidsTemplatesIfNeeded(userId: string) {
+  try {
+    const [userRow] = await db
+      .select({ id: users.id, preferences: users.preferences })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    if (!userRow || userRow.preferences?.seededAnimeKidsTemplates) return;
+
+    const [vaultServer] = await db
+      .select({ id: mediaServers.id })
+      .from(mediaServers)
+      .where(and(eq(mediaServers.userId, userId), eq(mediaServers.serverType, 'local_upload')))
+      .limit(1);
+
+    const existingRows = await db
+      .select({ title: mediaItems.title })
+      .from(mediaItems)
+      .where(eq(mediaItems.userId, userId));
+    const existingTitles = new Set(existingRows.map((r) => r.title.toLowerCase()));
+
+    const missing = ANIME_KIDS_SHOWCASE_ITEMS.filter((t) => !existingTitles.has(t.title.toLowerCase()));
+    if (missing.length > 0) {
+      await db.insert(mediaItems).values(
+        missing.map((t) => ({
+          userId,
+          serverId: vaultServer?.id ?? null,
+          mediaType: t.mediaType,
+          title: t.title,
+          overview: t.overview,
+          releaseYear: t.releaseYear,
+          runtimeMinutes: t.runtimeMinutes,
+          rating: t.rating,
+          contentRating: t.contentRating,
+          genres: t.genres,
+          language: t.language,
+          posterUrl: t.posterUrl,
+          backdropUrl: t.backdropUrl,
+          resolution: t.resolution,
+          videoCodec: t.videoCodec,
+          audioCodec: t.audioCodec,
+          containerFormat: t.containerFormat,
+          fileSizeBytes: 0,
+          isFeatured: false,
+          isPublic: false,
+          metadataSource: 'manual' as const,
+        })),
+      );
+    }
+
+    await db
+      .update(users)
+      .set({
+        preferences: {
+          ...(userRow.preferences ?? DEFAULT_PREFERENCES),
+          seededAnimeKidsTemplates: true,
+        },
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, userId));
+  } catch (error) {
+    console.error('Seed anime/kids templates failed:', error);
+  }
+}
+
+export async function seedPodcastTemplatesIfNeeded(userId: string) {
+  try {
+    const [userRow] = await db
+      .select({ id: users.id, preferences: users.preferences })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    if (!userRow || userRow.preferences?.seededPodcastTemplates) return;
+
+    const [vaultServer] = await db
+      .select({ id: mediaServers.id })
+      .from(mediaServers)
+      .where(and(eq(mediaServers.userId, userId), eq(mediaServers.serverType, 'local_upload')))
+      .limit(1);
+
+    const existingRows = await db
+      .select({ title: mediaItems.title })
+      .from(mediaItems)
+      .where(eq(mediaItems.userId, userId));
+    const existingTitles = new Set(existingRows.map((r) => r.title.toLowerCase()));
+
+    const missing = PODCAST_SHOWCASE_ITEMS.filter((t) => !existingTitles.has(t.title.toLowerCase()));
+    for (const template of missing) {
+      const [created] = await db
+        .insert(mediaItems)
+        .values({
+          userId,
+          serverId: vaultServer?.id ?? null,
+          mediaType: template.mediaType,
+          title: template.title,
+          overview: template.overview,
+          releaseYear: template.releaseYear,
+          runtimeMinutes: template.runtimeMinutes,
+          rating: template.rating,
+          contentRating: template.contentRating,
+          genres: template.genres,
+          language: template.language,
+          posterUrl: template.posterUrl,
+          backdropUrl: template.backdropUrl,
+          resolution: template.resolution,
+          videoCodec: template.videoCodec,
+          audioCodec: template.audioCodec,
+          containerFormat: template.containerFormat,
+          fileSizeBytes: 0,
+          isFeatured: false,
+          isPublic: false,
+          metadataSource: 'manual' as const,
+        })
+        .returning();
+
+      for (const s of template.seasons ?? []) {
+        const [seasonRow] = await db
+          .insert(seasons)
+          .values({
+            seriesId: created.id,
+            seasonNumber: s.seasonNumber,
+            title: s.title,
+            overview: s.overview,
+            posterUrl: s.posterUrl,
+            releaseYear: s.releaseYear,
+          })
+          .returning();
+
+        if (s.episodes.length > 0) {
+          await db.insert(episodes).values(
+            s.episodes.map((ep) => ({
+              seasonId: seasonRow.id,
+              seriesId: created.id,
+              episodeNumber: ep.episodeNumber,
+              title: ep.title,
+              overview: ep.overview,
+              runtimeMinutes: ep.runtimeMinutes,
+              stillUrl: ep.stillUrl,
+              resolution: ep.resolution,
+              videoCodec: ep.videoCodec,
+              containerFormat: ep.containerFormat,
+              airDate: ep.airDate,
+            })),
+          );
+        }
+      }
+    }
+
+    await db
+      .update(users)
+      .set({
+        preferences: {
+          ...(userRow.preferences ?? DEFAULT_PREFERENCES),
+          seededPodcastTemplates: true,
+        },
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, userId));
+  } catch (error) {
+    console.error('Seed podcast templates failed:', error);
+  }
+}
+
+export async function seedClipTemplatesIfNeeded(userId: string) {
+  try {
+    const [userRow] = await db
+      .select({ id: users.id, preferences: users.preferences })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    if (!userRow || userRow.preferences?.seededClipTemplates) return;
+
+    const [vaultServer] = await db
+      .select({ id: mediaServers.id })
+      .from(mediaServers)
+      .where(and(eq(mediaServers.userId, userId), eq(mediaServers.serverType, 'local_upload')))
+      .limit(1);
+
+    const existingRows = await db
+      .select({ title: mediaItems.title })
+      .from(mediaItems)
+      .where(eq(mediaItems.userId, userId));
+    const existingTitles = new Set(existingRows.map((r) => r.title.toLowerCase()));
+
+    const missing = CLIP_SHOWCASE_ITEMS.filter((t) => !existingTitles.has(t.title.toLowerCase()));
+    if (missing.length > 0) {
+      await db.insert(mediaItems).values(
+        missing.map((t) => ({
+          userId,
+          serverId: vaultServer?.id ?? null,
+          mediaType: t.mediaType,
+          title: t.title,
+          overview: t.overview,
+          releaseYear: t.releaseYear,
+          runtimeMinutes: t.runtimeMinutes,
+          rating: t.rating,
+          contentRating: t.contentRating,
+          genres: t.genres,
+          language: t.language,
+          posterUrl: t.posterUrl,
+          backdropUrl: t.backdropUrl,
+          trailerUrl: t.trailerUrl,
+          resolution: t.resolution,
+          videoCodec: t.videoCodec,
+          audioCodec: t.audioCodec,
+          containerFormat: t.containerFormat,
+          fileSizeBytes: t.fileSizeBytes ?? 0,
+          storageKey: t.storageKey,
+          isFeatured: false,
+          isPublic: false,
+          metadataSource: 'manual' as const,
+        })),
+      );
+    }
+
+    await db
+      .update(users)
+      .set({
+        preferences: {
+          ...(userRow.preferences ?? DEFAULT_PREFERENCES),
+          seededClipTemplates: true,
+        },
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, userId));
+  } catch (error) {
+    console.error('Seed clip templates failed:', error);
+  }
+}
+
 export async function getUserLibraryPayload(userId: string, isAdmin = false) {
   try {
+    await seedAnimeKidsTemplatesIfNeeded(userId);
+    await seedPodcastTemplatesIfNeeded(userId);
+    await seedClipTemplatesIfNeeded(userId);
     const items = await db
       .select()
       .from(mediaItems)
@@ -1196,7 +1434,19 @@ export async function updateUserProfileRecord(
       updatedAt: new Date(),
     };
     if (updates.displayName) setValues.displayName = updates.displayName;
-    if (updates.preferences) setValues.preferences = updates.preferences;
+    if (updates.preferences) {
+      const [current] = await db
+        .select({ preferences: users.preferences })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
+      setValues.preferences = {
+        ...updates.preferences,
+        seededAnimeKidsTemplates: current?.preferences?.seededAnimeKidsTemplates ?? true,
+        seededPodcastTemplates: current?.preferences?.seededPodcastTemplates ?? true,
+        seededClipTemplates: current?.preferences?.seededClipTemplates ?? true,
+      };
+    }
     const [updated] = await db.update(users).set(setValues).where(eq(users.id, userId)).returning();
     return updated ?? null;
   } catch (error) {

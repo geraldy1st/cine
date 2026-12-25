@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Film, Globe, Heart, Lock, Play } from 'lucide-react';
 import type { MediaItemDTO } from '../types/media.ts';
 import { formatRuntime } from '../data/showcaseCatalog.ts';
@@ -14,6 +14,9 @@ interface MediaCardProps {
 export function MediaCard({ item, onSelect, onPlay, onToggleFavorite, wide = false }: MediaCardProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const imageSrc = wide ? item.backdropUrl || item.posterUrl : item.posterUrl || item.backdropUrl;
+  useEffect(() => {
+    setImgFailed(false);
+  }, [imageSrc]);
   const percent = item.progress?.percentComplete ?? 0;
 
   const seasonCount = item.seasons?.length ?? 0;
@@ -26,7 +29,9 @@ export function MediaCard({ item, onSelect, onPlay, onToggleFavorite, wide = fal
   const metaParts = [
     item.releaseYear ? String(item.releaseYear) : null,
     item.genres[0] ?? null,
-    item.mediaType === 'series' || (item.mediaType === 'personal' && (seasonCount > 0 || episodeCount > 0))
+    item.mediaType === 'series' ||
+    ((item.mediaType === 'personal' || item.mediaType === 'anime' || item.mediaType === 'kids' || item.mediaType === 'podcast') &&
+      (seasonCount > 0 || episodeCount > 0))
       ? seriesLabel
       : formatRuntime(item.runtimeMinutes) || null,
   ].filter(Boolean);
@@ -85,7 +90,7 @@ export function MediaCard({ item, onSelect, onPlay, onToggleFavorite, wide = fal
                 className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-[#F4F4F5] text-[#09090B] text-xs font-semibold hover:bg-white transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
-                {percent > 1 && percent < 92 ? 'Resume' : 'Play'}
+                {percent > 1 && percent < 92 ? 'Resume' : item.mediaType === 'podcast' ? 'Listen' : 'Play'}
               </button>
             )}
             {onToggleFavorite && (
@@ -95,7 +100,7 @@ export function MediaCard({ item, onSelect, onPlay, onToggleFavorite, wide = fal
                   e.stopPropagation();
                   onToggleFavorite(item);
                 }}
-                aria-label={item.isFavorite ? `Remove ${item.title} from favorites` : `Add ${item.title} to favorites`}
+                aria-label={item.isFavorite ? `Remove ${item.title} from Wish List` : `Add ${item.title} to Wish List`}
                 className={`p-2 rounded-lg transition-colors cursor-pointer ${
                   item.isFavorite
                     ? 'bg-[#E11D48] text-white'

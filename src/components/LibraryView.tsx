@@ -1,15 +1,17 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { FolderPlus, Search, Trash2, Upload } from 'lucide-react';
 import type { CollectionDTO, MediaItemDTO, UploadJobDTO } from '../types/media.ts';
 import { MediaCard } from './MediaCard.tsx';
 import { formatBytes } from '../data/showcaseCatalog.ts';
+
+type LibraryFilter = 'all' | 'movie' | 'series' | 'anime' | 'kids' | 'podcast' | 'clip' | 'personal' | 'public' | 'favorites';
 
 interface LibraryViewProps {
   items: MediaItemDTO[];
   collections: CollectionDTO[];
   uploads: UploadJobDTO[];
   isAuthenticated: boolean;
-  initialFilter?: 'all' | 'movie' | 'series' | 'personal' | 'public' | 'favorites';
+  initialFilter?: LibraryFilter;
   heading?: string;
   onSelect: (item: MediaItemDTO) => void;
   onPlay: (item: MediaItemDTO) => void;
@@ -35,12 +37,16 @@ export function LibraryView({
   onDeleteCollection,
   onOpenAuth,
 }: LibraryViewProps) {
-  const [filter, setFilter] = useState<'all' | 'movie' | 'series' | 'personal' | 'public' | 'favorites'>(initialFilter);
+  const [filter, setFilter] = useState<LibraryFilter>(initialFilter);
   const [query, setQuery] = useState('');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
   const [showNewCollection, setShowNewCollection] = useState(false);
   const [colName, setColName] = useState('');
   const [colDesc, setColDesc] = useState('');
+
+  useEffect(() => {
+    setFilter(initialFilter);
+  }, [initialFilter]);
 
   const allGenres = useMemo(() => {
     const set = new Set<string>();
@@ -53,6 +59,10 @@ export function LibraryView({
     return items.filter((item) => {
       if (filter === 'movie' && item.mediaType !== 'movie') return false;
       if (filter === 'series' && item.mediaType !== 'series') return false;
+      if (filter === 'anime' && item.mediaType !== 'anime') return false;
+      if (filter === 'kids' && item.mediaType !== 'kids') return false;
+      if (filter === 'podcast' && item.mediaType !== 'podcast') return false;
+      if (filter === 'clip' && item.mediaType !== 'clip') return false;
       if (filter === 'personal' && item.mediaType !== 'personal') return false;
       if (filter === 'public' && !item.isPublic) return false;
       if (filter === 'favorites' && !item.isFavorite) return false;
@@ -116,9 +126,13 @@ export function LibraryView({
               { id: 'all', label: 'All' },
               { id: 'movie', label: 'Movies' },
               { id: 'series', label: 'TV Shows' },
+              { id: 'anime', label: 'Anime' },
+              { id: 'kids', label: 'Kids' },
+              { id: 'podcast', label: 'Podcasts' },
+              { id: 'clip', label: 'Clips' },
               { id: 'personal', label: 'Personal' },
               { id: 'public', label: 'Public' },
-              { id: 'favorites', label: 'Favorites' },
+              { id: 'favorites', label: 'Wish List' },
             ] as const
           ).map((tab) => (
             <button

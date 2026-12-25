@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
@@ -44,6 +45,7 @@ import {
   upsertWatchProgress,
 } from './src/db/repository.ts';
 import {
+  ALLOWED_AUDIO_EXTENSIONS,
   ALLOWED_IMAGE_EXTENSIONS,
   ALLOWED_SUBTITLE_EXTENSIONS,
   ALLOWED_VIDEO_EXTENSIONS,
@@ -57,6 +59,8 @@ import {
 } from './src/lib/security.ts';
 import { syncServerLibrary, testServerConnection, type ServerCredentials } from './src/lib/server-connectors.ts';
 import { parseCloudStreamLink } from './src/lib/cloud-links.ts';
+import { fetchImdbMetadata } from './src/lib/imdb.ts';
+import { fetchYouTubeVideoMetadata } from './src/lib/youtube.ts';
 
 async function resolvePcloudDirectUrl(
   code: string,
@@ -300,7 +304,11 @@ async function extractPosterFrame(videoPath: string, durationSeconds: number | n
 
 interface ResolvedStreamMetadata {
   thumbnailUrl: string | null;
-  suggestedTitle?: string;
+  suggestedTitle?: string | null;
+  overview?: string | null;
+  releaseYear?: number | null;
+  genres?: string[];
+  authorName?: string | null;
   durationMinutes?: number | null;
   resolution?: string | null;
   videoCodec?: string | null;
@@ -316,40 +324,20 @@ async function resolveStreamMetadata(rawUrl: string): Promise<ResolvedStreamMeta
 
   try {
     if (parsed.provider === 'youtube' && parsed.fileId) {
-      const maxRes = `https://i.ytimg.com/vi/${encodeURIComponent(parsed.fileId)}/maxresdefault.jpg`;
-      let thumbnailUrl =
-        parsed.thumbnailUrl ?? `https://i.ytimg.com/vi/${encodeURIComponent(parsed.fileId)}/hqdefault.jpg`;
-      let durationMinutes: number | null = null;
-      let suggestedTitle: string | undefined;
-
-      const [headRes, watchRes] = await Promise.allSettled([
-        fetch(maxRes, { method: 'HEAD', signal: controller.signal }),
-        fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(parsed.fileId)}`, {
-          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Cinevault/1.0)' },
-          signal: controller.signal,
-        }),
-      ]);
-
-      if (headRes.status === 'fulfilled' && headRes.value.ok) {
-        thumbnailUrl = maxRes;
-      }
-      if (watchRes.status === 'fulfilled' && watchRes.value.ok) {
-        const html = await watchRes.value.text();
-        const lenMatch = html.match(/"lengthSeconds":"(\d+)"/) ?? html.match(/"approxDurationMs":"(\d+)"/);
-        if (lenMatch?.[1]) {
-          const rawVal = Number.parseInt(lenMatch[1], 10);
-          const sec = lenMatch[0].includes('approxDurationMs') ? rawVal / 1000 : rawVal;
-          if (Number.isFinite(sec) && sec > 0) {
-            durationMinutes = Math.max(1, Math.round(sec / 60));
-          }
-        }
-        const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
-        if (titleMatch?.[1]) {
-          const cleaned = titleMatch[1].replace(/\s*-\s*YouTube\s*$/i, '').trim();
-          if (cleaned) suggestedTitle = cleaned;
-        }
-      }
-      return { thumbnailUrl, durationMinutes, suggestedTitle };
+      const yt = await fetchYouTubeVideoMetadata(parsed.fileId);
+      return {
+        thumbnailUrl:
+          yt.thumbnailUrl ??
+          parsed.thumbnailUrl ??
+          `https://i.ytimg.com/vi/${encodeURIComponent(parsed.fileId)}/hqdefault.jpg`,
+        suggestedTitle: yt.title,
+        overview: yt.overview,
+        releaseYear: yt.releaseYear,
+        genres: yt.genres,
+        authorName: yt.authorName,
+        durationMinutes: yt.durationMinutes,
+        resolution: yt.resolution,
+      };
     }
 
     if (parsed.provider === 'vimeo' && parsed.fileId) {
@@ -359,6 +347,9 @@ async function resolveStreamMetadata(rawUrl: string): Promise<ResolvedStreamMeta
         const data = (await res.json()) as {
           thumbnail_url?: string;
           title?: string;
+          description?: string;
+          upload_date?: string;
+          author_name?: string;
           duration?: number;
           width?: number;
           height?: number;
@@ -368,9 +359,14 @@ async function resolveStreamMetadata(rawUrl: string): Promise<ResolvedStreamMeta
           typeof data.duration === 'number' && data.duration > 0
             ? Math.max(1, Math.round(data.duration / 60))
             : null;
+        const yearMatch = data.upload_date?.match(/^(\d{4})/);
+        const releaseYear = yearMatch?.[1] ? Number.parseInt(yearMatch[1], 10) : null;
         return {
           thumbnailUrl: thumb,
-          suggestedTitle: data.title,
+          suggestedTitle: data.title ?? null,
+          overview: data.description?.trim().slice(0, 1500) || null,
+          releaseYear,
+          authorName: data.author_name ?? null,
           durationMinutes,
           resolution: formatVideoResolution(data.width, data.height),
         };
@@ -537,7 +533,11 @@ const uploadVideo = multer({
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
     if (!ALLOWED_VIDEO_EXTENSIONS.has(ext)) {
-      cb(new Error('Unsupported video format. Allowed formats: MP4, WebM, MOV, MKV, M3U8, MPD.'));
+      cb(
+        new Error(
+          'Unsupported media format. Allowed: MP4, WebM, MOV, MKV, MP3, M4A, AAC, OGG, WAV, OPUS, M3U8, MPD.',
+        ),
+      );
       return;
     }
     cb(null, true);
@@ -632,6 +632,18 @@ function getMimeFromExt(filename: string): string {
       return 'video/webm';
     case '.mkv':
       return 'video/x-matroska';
+    case '.mp3':
+      return 'audio/mpeg';
+    case '.m4a':
+      return 'audio/mp4';
+    case '.aac':
+      return 'audio/aac';
+    case '.ogg':
+      return 'audio/ogg';
+    case '.wav':
+      return 'audio/wav';
+    case '.opus':
+      return 'audio/opus';
     case '.m3u8':
       return 'application/vnd.apple.mpegurl';
     case '.mpd':
@@ -650,7 +662,7 @@ const preferencesSchema = z.object({
 });
 
 const createMediaSchema = z.object({
-  mediaType: z.enum(['movie', 'series', 'personal']).default('movie'),
+  mediaType: z.enum(['movie', 'series', 'anime', 'kids', 'podcast', 'clip', 'personal']).default('movie'),
   title: z.string().trim().min(1).max(200),
   overview: z.string().max(2000).optional(),
   releaseYear: z.number().int().min(1888).max(2100).nullable().optional(),
@@ -804,12 +816,43 @@ app.post('/api/links/preview', requireAuth, async (req: AuthRequest, res: Respon
     hint: parsed.hint,
     thumbnailUrl: resolved.thumbnailUrl,
     suggestedTitle: resolved.suggestedTitle ?? null,
+    overview: resolved.overview ?? null,
+    releaseYear: resolved.releaseYear ?? null,
+    genres: resolved.genres ?? [],
+    authorName: resolved.authorName ?? null,
     durationMinutes: resolved.durationMinutes ?? null,
     resolution: resolved.resolution ?? null,
     videoCodec: resolved.videoCodec ?? null,
     audioCodec: resolved.audioCodec ?? null,
   });
 });
+
+// Lookup movie / TV show cover & missing metadata from IMDb (URL, ttID, or title)
+app.post(
+  '/api/metadata/imdb',
+  requireAuth,
+  serverProbeLimiter,
+  async (req: AuthRequest, res: Response) => {
+    const parsed = z
+      .object({
+        query: z.string().trim().min(1).max(400),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Paste an IMDb, TVMaze, TMDb, Letterboxd, Wikipedia, or AlloCiné URL — or enter a title.' });
+      return;
+    }
+    const result = await fetchImdbMetadata(parsed.data.query);
+    if (!result.match) {
+      res.status(404).json({
+        error: result.error || 'No matching metadata found.',
+        candidates: result.candidates,
+      });
+      return;
+    }
+    res.json(result);
+  },
+);
 
 // Media CRUD
 app.post('/api/media', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -839,6 +882,11 @@ app.post('/api/media', requireAuth, async (req: AuthRequest, res: Response) => {
     let resolvedVideoCodec = d.videoCodec ?? null;
     let resolvedAudioCodec: string | null = null;
 
+    if (d.mediaType === 'clip' && d.runtimeMinutes && d.runtimeMinutes > 5) {
+      res.status(400).json({ error: 'Clips must be 5 minutes or shorter.' });
+      return;
+    }
+
     if (d.streamUrl && (!resolvedPosterUrl || !resolvedRuntimeMinutes || !resolvedResolution || !resolvedVideoCodec)) {
       const meta = await resolveStreamMetadata(d.streamUrl);
       if (!resolvedPosterUrl) resolvedPosterUrl = meta.thumbnailUrl;
@@ -846,6 +894,11 @@ app.post('/api/media', requireAuth, async (req: AuthRequest, res: Response) => {
       if (!resolvedResolution && meta.resolution) resolvedResolution = meta.resolution;
       if (!resolvedVideoCodec && meta.videoCodec) resolvedVideoCodec = meta.videoCodec;
       if (meta.audioCodec) resolvedAudioCodec = meta.audioCodec;
+    }
+
+    if (d.mediaType === 'clip' && resolvedRuntimeMinutes && resolvedRuntimeMinutes > 5) {
+      res.status(400).json({ error: 'Clips must be 5 minutes or shorter.' });
+      return;
     }
 
     const item = await createMediaItemRecord({
@@ -873,7 +926,12 @@ app.post('/api/media', requireAuth, async (req: AuthRequest, res: Response) => {
 
     if (
       d.streamUrl &&
-      (d.mediaType === 'series' || (d.mediaType === 'personal' && (d.seasonNumber || d.episodeNumber)))
+      (d.mediaType === 'series' ||
+        ((d.mediaType === 'personal' ||
+          d.mediaType === 'anime' ||
+          d.mediaType === 'kids' ||
+          d.mediaType === 'podcast') &&
+          (d.seasonNumber || d.episodeNumber)))
     ) {
       await createSeasonAndEpisode({
         userId: req.dbUser!.id,
@@ -944,6 +1002,22 @@ app.patch('/api/media/:id', requireAuth, async (req: AuthRequest, res: Response)
     if (d.posterUrl !== undefined && d.backdropUrl === undefined) {
       updates['backdropUrl'] = d.posterUrl;
     }
+    const existing = await getOwnedMediaItem(req.dbUser!.id, itemId, req.dbUser!.role === 'admin');
+    if (!existing) {
+      res.status(404).json({ error: 'Media item not found.' });
+      return;
+    }
+
+    const effectiveType = d.mediaType ?? existing.mediaType;
+    const effectiveRuntime =
+      d.runtimeMinutes !== undefined
+        ? d.runtimeMinutes
+        : (updates['runtimeMinutes'] as number | null | undefined) ?? existing.runtimeMinutes;
+    if (effectiveType === 'clip' && effectiveRuntime && effectiveRuntime > 5) {
+      res.status(400).json({ error: 'Clips must be 5 minutes or shorter.' });
+      return;
+    }
+
     const updated = await updateMediaItemRecord(
       req.dbUser!.id,
       itemId,
@@ -1279,7 +1353,14 @@ app.post(
       const ext = path.extname(req.file.originalname).toLowerCase().replace('.', '') || 'mp4';
       const title = (body['title'] || req.file.originalname.replace(/\.[^.]+$/, '')).trim().slice(0, 200);
       const mediaType =
-        body['mediaType'] === 'series' || body['mediaType'] === 'personal' ? body['mediaType'] : 'movie';
+        body['mediaType'] === 'series' ||
+        body['mediaType'] === 'anime' ||
+        body['mediaType'] === 'kids' ||
+        body['mediaType'] === 'podcast' ||
+        body['mediaType'] === 'clip' ||
+        body['mediaType'] === 'personal'
+          ? body['mediaType']
+          : 'movie';
       const overview = (body['overview'] || '').slice(0, 2000);
       const releaseYear = body['releaseYear'] ? Number.parseInt(body['releaseYear'], 10) : null;
       const clientRuntimeMinutes = body['runtimeMinutes'] ? Number.parseInt(body['runtimeMinutes'], 10) : null;
@@ -1315,9 +1396,20 @@ app.post(
       const videoCodec = probed.videoCodec;
       const audioCodec = probed.audioCodec;
 
+      if (
+        mediaType === 'clip' &&
+        ((probed.durationSeconds !== null && probed.durationSeconds > 300) ||
+          (runtimeMinutes !== null && runtimeMinutes > 5))
+      ) {
+        if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+        res.status(400).json({ error: 'Clips must be 5 minutes (300 seconds) or shorter.' });
+        return;
+      }
+
+      const isAudioFile = ALLOWED_AUDIO_EXTENSIONS.has(`.${ext}`);
       const customPosterUrl = body['posterUrl'] && isSafeMediaUrl(body['posterUrl']) ? body['posterUrl'] : null;
       let savedPoster = customPosterUrl ?? saveDataUrlPoster(body['thumbnailDataUrl']);
-      if (!savedPoster) {
+      if (!savedPoster && !isAudioFile) {
         savedPoster = await extractPosterFrame(req.file.path, probed.durationSeconds);
       }
 
@@ -1403,6 +1495,15 @@ app.post(
           res.status(404).json({ error: 'Media item not found.' });
           return;
         }
+        if (
+          ownedItem.mediaType === 'clip' &&
+          ((probed.durationSeconds !== null && probed.durationSeconds > 300) ||
+            (runtimeMinutes !== null && runtimeMinutes > 5))
+        ) {
+          if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+          res.status(400).json({ error: 'Clips must be 5 minutes (300 seconds) or shorter.' });
+          return;
+        }
         const [updated] = await db
           .update(mediaItems)
           .set({
@@ -1441,6 +1542,9 @@ app.post(
         return;
       }
 
+      const rawRating = body['rating']?.trim() || null;
+      const safeRating = rawRating && /^\d{1,2}(?:\.\d)?$/.test(rawRating) ? rawRating : null;
+
       const item = await createMediaItemRecord({
         userId: req.dbUser!.id,
         mediaType,
@@ -1448,6 +1552,7 @@ app.post(
         overview,
         releaseYear: Number.isFinite(releaseYear) ? releaseYear : null,
         runtimeMinutes,
+        rating: safeRating,
         genres,
         posterUrl: savedPoster,
         backdropUrl: savedPoster,
@@ -1463,7 +1568,14 @@ app.post(
 
       const initialSeason = body['seasonNumber'] ? Math.max(1, Number.parseInt(body['seasonNumber'], 10) || 1) : null;
       const initialEp = body['episodeNumber'] ? Math.max(1, Number.parseInt(body['episodeNumber'], 10) || 1) : null;
-      if (mediaType === 'series' || (mediaType === 'personal' && (initialSeason || initialEp))) {
+      if (
+        mediaType === 'series' ||
+        ((mediaType === 'personal' ||
+          mediaType === 'anime' ||
+          mediaType === 'kids' ||
+          mediaType === 'podcast') &&
+          (initialSeason || initialEp))
+      ) {
         const sNum = initialSeason ?? 1;
         const eNum = initialEp ?? 1;
         const epTitle = (body['episodeTitle'] || '').trim() || `${title} · Episode ${eNum}`;
@@ -1666,6 +1778,30 @@ app.post('/api/media/:id/stream-token', requireAuth, async (req: AuthRequest, re
         playbackMode: 'preview',
       });
       res.json({ mode: 'preview', streamUrl: null });
+      return;
+    }
+
+    if (storageKey.startsWith('asset:')) {
+      const assetPath = storageKey.slice('asset:'.length);
+      if (!isSafeMediaUrl(assetPath)) {
+        res.status(400).json({ error: 'Stored clip path is invalid.' });
+        return;
+      }
+      await logStreamSession({
+        userId: req.dbUser!.id,
+        mediaItemId: itemId,
+        episodeId,
+        serverId,
+        deviceLabel: String(req.headers['user-agent'] || 'Web Browser').slice(0, 80),
+        playbackMode: 'direct',
+      });
+      res.json({
+        mode: 'direct',
+        streamUrl: assetPath,
+        originalUrl: assetPath,
+        provider: 'direct',
+        providerLabel: 'Clips',
+      });
       return;
     }
 
@@ -2080,9 +2216,16 @@ app.get('/api/health', (_req, res) => {
 });
 
 async function start() {
+  const server = http.createServer(app);
+
   if (!isProd) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: { server },
+        allowedHosts: true,
+        hmr: false,
+        ws: { server },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -2095,7 +2238,7 @@ async function start() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  server.listen(PORT, '0.0.0.0', () => {
     console.log(`CINEVAULT server listening on http://0.0.0.0:${PORT}`);
   });
 }
