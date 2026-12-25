@@ -55,6 +55,39 @@ export const requireAuth = async (
   }
 };
 
+export const optionalAuth = async (
+  req: AuthRequest,
+  _res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    next();
+    return;
+  }
+
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) {
+    next();
+    return;
+  }
+
+  try {
+    const decoded = await adminAuth.verifyIdToken(token);
+    req.firebaseUser = decoded;
+    const dbUser = await getOrCreateUser({
+      uid: decoded.uid,
+      email: decoded.email ?? `${decoded.uid}@cinevault.local`,
+      displayName: decoded.name || (decoded.email ? decoded.email.split('@')[0] : 'CineVault User'),
+      avatarUrl: decoded.picture ?? null,
+    });
+    req.dbUser = dbUser;
+  } catch {
+    // Proceed unauthenticated when optional token is invalid/expired
+  }
+  next();
+};
+
 export const requireAdmin = (req: AuthRequest, res: Response, next: NextFunction): void => {
   if (!req.dbUser) {
     res.status(401).json({ error: 'Authentication required.' });

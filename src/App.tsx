@@ -3,18 +3,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { CheckCircle2, Heart, Info, Play, Search, AlertCircle, X } from 'lucide-react';
 import { auth, authFetch, getAuthToken, logOut } from './lib/firebase.ts';
 import type {
   AppView,
   CollectionDTO,
+  ConversationThreadDTO,
+  DirectMessageDTO,
   EpisodeDTO,
   MediaItemDTO,
   MediaServerDTO,
   MediaType,
   PlaybackMode,
+  PublicUserSummaryDTO,
   UploadJobDTO,
   UserPreferences,
   UserProfile,
@@ -24,6 +27,7 @@ import { Navbar } from './components/Navbar.tsx';
 import { MediaRow } from './components/MediaRow.tsx';
 import { MediaCard } from './components/MediaCard.tsx';
 import { ClipsFeedView } from './components/ClipsFeedView.tsx';
+import { SearchView } from './components/SearchView.tsx';
 import { DetailModal } from './components/DetailModal.tsx';
 import { VideoPlayer } from './components/VideoPlayer.tsx';
 import { UploadModal } from './components/UploadModal.tsx';
@@ -31,6 +35,7 @@ import { AuthModal } from './components/AuthModal.tsx';
 import { LibraryView } from './components/LibraryView.tsx';
 import { ProfileView } from './components/ProfileView.tsx';
 import { AdminDashboardView } from './components/AdminDashboardView.tsx';
+import { MessagesModal, type WsDmEvent } from './components/MessagesModal.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 
 interface ActivePlayback {
@@ -73,6 +78,16 @@ export default function App() {
   const [homeSearchType, setHomeSearchType] = useState<
     'all' | 'movie' | 'clip' | 'podcast' | 'series' | 'anime' | 'kids'
   >('all');
+  const [messagesState, setMessagesState] = useState<{
+    open: boolean;
+    partner: PublicUserSummaryDTO | null;
+  }>({ open: false, partner: null });
+  const [unreadMessages, setUnreadMessages] = useState(0);
+  const [latestWsEvent, setLatestWsEvent] = useState<WsDmEvent | null>(null);
+  const [requestedCreator, setRequestedCreator] = useState<PublicUserSummaryDTO | null>(null);
+
+  const messagesOpenRef = useRef(false);
+  messagesOpenRef.current = messagesState.open;
 
   const showToast = useCallback((text: string, tone: 'ok' | 'error' = 'ok') => {
     const id = Date.now() + Math.random();
@@ -85,9 +100,10 @@ export default function App() {
   const loadAccountData = useCallback(async () => {
     setLoadingLibrary(true);
     try {
-      const [meRes, libRes] = await Promise.all([
+      const [meRes, libRes, dmRes] = await Promise.all([
         authFetch('/api/me'),
         authFetch('/api/library'),
+        authFetch('/api/messages/threads'),
       ]);
       if (!meRes.ok || !libRes.ok) {
         throw new Error('Unable to sync your library from the server.');
@@ -104,6 +120,13 @@ export default function App() {
       setServers(libData.servers);
       setCollections(libData.collections);
       setUploads(libData.uploads);
+      if (dmRes.ok) {
+        const dmData = (await dmRes.json()) as {
+          threads?: ConversationThreadDTO[];
+          unreadTotal?: number;
+        };
+        setUnreadMessages(dmData.unreadTotal ?? 0);
+      }
       setSelectedItem((current) =>
         current ? libData.items.find((i) => i.id === current.id) ?? null : null,
       );
@@ -124,11 +147,78 @@ export default function App() {
         setServers([]);
         setCollections(SHOWCASE_COLLECTIONS);
         setUploads([]);
+        setUnreadMessages(0);
+        setMessagesState({ open: false, partner: null });
       }
       setAuthReady(true);
     });
     return () => unsubscribe();
   }, [loadAccountData]);
+
+  // Authenticated WebSocket listener for live private messages & read receipts
+  useEffect(() => {
+    if (!user) return;
+    let disposed = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
+
+    const connect = () => {
+      if (disposed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(`${proto}//${window.location.host}/ws/messages`);
+      ws = socket;
+
+      socket.addEventListener('open', async () => {
+        attempt = 0;
+        const token = await getAuthToken();
+        if (token && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'auth', token }));
+        }
+      });
+
+      socket.addEventListener('message', (event) => {
+        try {
+          const payload = JSON.parse(String(event.data)) as {
+            type?: string;
+            message?: DirectMessageDTO;
+            byUserId?: string;
+          };
+          if (payload.type === 'dm:message' && payload.message) {
+            const msg = payload.message;
+            setLatestWsEvent({ type: 'dm:message', message: msg, seq: Date.now() + Math.random() });
+            if (msg.senderId !== user.id && !messagesOpenRef.current) {
+              setUnreadMessages((prev) => prev + 1);
+              showToast('New private message received.');
+            }
+          } else if (payload.type === 'dm:read' && payload.byUserId) {
+            setLatestWsEvent({
+              type: 'dm:read',
+              byUserId: payload.byUserId,
+              seq: Date.now() + Math.random(),
+            });
+          }
+        } catch {
+          // Ignore malformed frame
+        }
+      });
+
+      socket.addEventListener('close', () => {
+        if (disposed) return;
+        const delay = Math.min(15000, 1200 * Math.pow(1.6, attempt));
+        attempt += 1;
+        reconnectTimer = window.setTimeout(connect, delay);
+      });
+    };
+
+    connect();
+
+    return () => {
+      disposed = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (ws) ws.close();
+    };
+  }, [user, showToast]);
 
   // Derived Home Rails
   const featured = useMemo(
@@ -552,6 +642,14 @@ export default function App() {
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
         user={user}
+        unreadMessages={unreadMessages}
+        onOpenMessages={() => {
+          if (!user) {
+            setAuthOpen(true);
+          } else {
+            setMessagesState({ open: true, partner: null });
+          }
+        }}
         onOpenAuth={() => setAuthOpen(true)}
       />
 
@@ -857,6 +955,22 @@ export default function App() {
           </div>
         )}
 
+        {activeView === 'search' && (
+          <SearchView
+            localItems={items}
+            isAuthenticated={Boolean(user)}
+            currentUserId={user?.id ?? null}
+            initialCreator={requestedCreator}
+            onClearInitialCreator={() => setRequestedCreator(null)}
+            onSelect={setSelectedItem}
+            onPlay={(item) => handlePlay(item)}
+            onToggleFavorite={handleToggleFavorite}
+            onRequireAuth={() => setAuthOpen(true)}
+            onMessageUser={(partner) => setMessagesState({ open: true, partner })}
+            onToast={showToast}
+          />
+        )}
+
         {activeView === 'clips' && (
           <ClipsFeedView
             clips={clipItems}
@@ -889,8 +1003,15 @@ export default function App() {
           <ProfileView
             user={user}
             servers={servers}
+            unreadMessages={unreadMessages}
             onOpenAuth={() => setAuthOpen(true)}
             onOpenAdmin={() => setActiveView('admin')}
+            onOpenMessages={() => setMessagesState({ open: true, partner: null })}
+            onViewCreator={(creator) => {
+              setRequestedCreator(creator);
+              setActiveView('search');
+            }}
+            onMessageUser={(creator) => setMessagesState({ open: true, partner: creator })}
             onSignOut={handleSignOut}
             onSaveProfile={handleSaveProfile}
             onRefreshServers={loadAccountData}
@@ -990,6 +1111,21 @@ export default function App() {
         open={authOpen}
         onClose={() => setAuthOpen(false)}
         onSuccess={() => showToast('Signed in to CINEVAULT.')}
+      />
+
+      <MessagesModal
+        open={messagesState.open}
+        currentUser={user}
+        initialPartner={messagesState.partner}
+        latestWsEvent={latestWsEvent}
+        onUnreadChange={setUnreadMessages}
+        onClose={() => setMessagesState({ open: false, partner: null })}
+        onOpenAuth={() => setAuthOpen(true)}
+        onViewCreator={(creator) => {
+          setMessagesState({ open: false, partner: null });
+          setRequestedCreator(creator);
+          setActiveView('search');
+        }}
       />
 
       <OfflineIndicator />

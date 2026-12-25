@@ -287,3 +287,41 @@ export const auditLogs = pgTable(
   },
   (table) => [index('audit_logs_created_idx').on(table.createdAt)],
 );
+
+export const userFollows = pgTable(
+  'user_follows',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    followerId: uuid('follower_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    followingId: uuid('following_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('user_follows_pair_uidx').on(table.followerId, table.followingId),
+    index('user_follows_following_idx').on(table.followingId),
+  ],
+);
+
+export const directMessages = pgTable(
+  'direct_messages',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    senderId: uuid('sender_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    recipientId: uuid('recipient_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    body: text('body').notNull(),
+    readAt: timestamp('read_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('dm_sender_recipient_created_idx').on(table.senderId, table.recipientId, table.createdAt),
+    index('dm_recipient_unread_idx').on(table.recipientId, table.readAt),
+  ],
+);

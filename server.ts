@@ -13,9 +13,11 @@ import { z } from 'zod';
 const execFileAsync = promisify(execFile);
 import { eq } from 'drizzle-orm';
 import { createServer as createViteServer } from 'vite';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { db } from './src/db/index.ts';
 import { episodes, mediaItems, uploadJobs } from './src/db/schema.ts';
-import { requireAdmin, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import { adminAuth } from './src/lib/firebase-admin.ts';
+import { optionalAuth, requireAdmin, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
   createCollectionRecord,
   createMediaItemRecord,
@@ -30,14 +32,23 @@ import {
   getAccessibleEpisode,
   getAccessibleMediaItem,
   getAdminOverview,
+  getConversationMessages,
+  getFollowList,
+  getOrCreateUser,
   getOwnedEpisode,
   getOwnedMediaItem,
   getOwnedServerRecord,
+  getPublicUserProfile,
   getUserLibraryPayload,
+  listUserConversations,
   logAudit,
   logStreamSession,
+  markConversationRead,
+  searchUsersAndMedia,
+  sendDirectMessage,
   toggleCollectionItem,
   toggleFavoriteRecord,
+  toggleUserFollow,
   updateMediaItemRecord,
   updateServerStatus,
   updateUserProfileRecord,
@@ -797,6 +808,200 @@ app.get('/api/library', requireAuth, async (req: AuthRequest, res: Response) => 
     res.json(data);
   } catch {
     res.status(500).json({ error: 'Unable to load your media library.' });
+  }
+});
+
+// Instagram-style global search for users, movies, clips, shows, and podcasts
+app.get('/api/search', optionalAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = z
+    .object({
+      q: z.string().max(100).optional().default(''),
+      type: z
+        .enum(['all', 'movie', 'clip', 'podcast', 'series', 'anime', 'kids', 'personal'])
+        .optional()
+        .default('all'),
+    })
+    .safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid search query.' });
+    return;
+  }
+  try {
+    const result = await searchUsersAndMedia({
+      query: parsed.data.q,
+      viewerUserId: req.dbUser?.id ?? null,
+      isAdmin: req.dbUser?.role === 'admin',
+      mediaType: parsed.data.type,
+    });
+    res.json(result);
+  } catch {
+    res.status(500).json({ error: 'Search failed. Please try again.' });
+  }
+});
+
+// Creator public profile & shared library
+app.get('/api/users/:id/profile', optionalAuth, async (req: AuthRequest, res: Response) => {
+  const targetUserId = req.params['id'] ?? '';
+  if (!z.string().uuid().safeParse(targetUserId).success) {
+    res.status(400).json({ error: 'Invalid user identifier.' });
+    return;
+  }
+  try {
+    const profile = await getPublicUserProfile({
+      targetUserId,
+      viewerUserId: req.dbUser?.id ?? null,
+      isAdmin: req.dbUser?.role === 'admin',
+    });
+    if (!profile) {
+      res.status(404).json({ error: 'User profile not found.' });
+      return;
+    }
+    res.json(profile);
+  } catch {
+    res.status(500).json({ error: 'Unable to load user profile.' });
+  }
+});
+
+// Active WebSocket connections mapped by database user ID
+const wsClientsByUserId = new Map<string, Set<WebSocket>>();
+
+function pushWsEvent(userId: string, payload: Record<string, unknown>) {
+  const clients = wsClientsByUserId.get(userId);
+  if (!clients || clients.size === 0) return;
+  const serialized = JSON.stringify(payload);
+  for (const sock of clients) {
+    if (sock.readyState === sock.OPEN) {
+      sock.send(serialized);
+    }
+  }
+}
+
+// Follow / Unfollow a user
+app.post('/api/users/:id/follow', requireAuth, async (req: AuthRequest, res: Response) => {
+  const targetUserId = req.params['id'] ?? '';
+  if (!z.string().uuid().safeParse(targetUserId).success) {
+    res.status(400).json({ error: 'Invalid user identifier.' });
+    return;
+  }
+  try {
+    const result = await toggleUserFollow(req.dbUser!.id, targetUserId);
+    if ('error' in result) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    if ('notFound' in result) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    res.json(result);
+  } catch {
+    res.status(500).json({ error: 'Failed to update follow status.' });
+  }
+});
+
+// Followers / Following lists
+app.get('/api/users/:id/follows', optionalAuth, async (req: AuthRequest, res: Response) => {
+  const targetUserId = req.params['id'] ?? '';
+  if (!z.string().uuid().safeParse(targetUserId).success) {
+    res.status(400).json({ error: 'Invalid user identifier.' });
+    return;
+  }
+  const kind = req.query['kind'] === 'following' ? 'following' : 'followers';
+  try {
+    const list = await getFollowList({
+      targetUserId,
+      kind,
+      viewerUserId: req.dbUser?.id ?? null,
+    });
+    res.json({ users: list });
+  } catch {
+    res.status(500).json({ error: 'Unable to load follow list.' });
+  }
+});
+
+// Direct Messages: list conversation threads + total unread count
+app.get('/api/messages/threads', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const data = await listUserConversations(req.dbUser!.id);
+    res.json(data);
+  } catch {
+    res.status(500).json({ error: 'Unable to load direct messages.' });
+  }
+});
+
+// Direct Messages: fetch thread with a specific user and mark incoming messages read
+app.get('/api/messages/:partnerId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const partnerId = req.params['partnerId'] ?? '';
+  if (!z.string().uuid().safeParse(partnerId).success) {
+    res.status(400).json({ error: 'Invalid recipient identifier.' });
+    return;
+  }
+  try {
+    const data = await getConversationMessages(req.dbUser!.id, partnerId);
+    if (!data) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    pushWsEvent(partnerId, {
+      type: 'dm:read',
+      byUserId: req.dbUser!.id,
+    });
+    res.json(data);
+  } catch {
+    res.status(500).json({ error: 'Unable to load conversation.' });
+  }
+});
+
+// Direct Messages: send a private message to a user
+app.post('/api/messages/:partnerId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const partnerId = req.params['partnerId'] ?? '';
+  if (!z.string().uuid().safeParse(partnerId).success) {
+    res.status(400).json({ error: 'Invalid recipient identifier.' });
+    return;
+  }
+  const parsed = z
+    .object({
+      body: z.string().trim().min(1).max(2000),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Message text must be between 1 and 2000 characters.' });
+    return;
+  }
+  try {
+    const result = await sendDirectMessage(req.dbUser!.id, partnerId, parsed.data.body);
+    if ('error' in result) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    if ('notFound' in result) {
+      res.status(404).json({ error: 'Recipient user not found.' });
+      return;
+    }
+    pushWsEvent(partnerId, { type: 'dm:message', message: result.message });
+    pushWsEvent(req.dbUser!.id, { type: 'dm:message', message: result.message });
+    res.status(201).json({ message: result.message });
+  } catch {
+    res.status(500).json({ error: 'Failed to send private message.' });
+  }
+});
+
+// Direct Messages: mark incoming messages in thread as read
+app.post('/api/messages/:partnerId/read', requireAuth, async (req: AuthRequest, res: Response) => {
+  const partnerId = req.params['partnerId'] ?? '';
+  if (!z.string().uuid().safeParse(partnerId).success) {
+    res.status(400).json({ error: 'Invalid recipient identifier.' });
+    return;
+  }
+  try {
+    await markConversationRead(req.dbUser!.id, partnerId);
+    pushWsEvent(partnerId, {
+      type: 'dm:read',
+      byUserId: req.dbUser!.id,
+    });
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'Failed to mark messages read.' });
   }
 });
 
@@ -2217,6 +2422,73 @@ app.get('/api/health', (_req, res) => {
 
 async function start() {
   const server = http.createServer(app);
+  const dmWss = new WebSocketServer({ noServer: true });
+
+  dmWss.on('connection', (ws) => {
+    let authedUserId: string | null = null;
+    const authTimeout = setTimeout(() => {
+      if (!authedUserId && ws.readyState === ws.OPEN) {
+        ws.close(4001, 'Authentication timeout');
+      }
+    }, 6000);
+
+    ws.on('message', async (raw) => {
+      try {
+        const msg = JSON.parse(String(raw)) as { type?: string; token?: string };
+        if (msg.type === 'auth' && typeof msg.token === 'string' && msg.token.trim()) {
+          const decoded = await adminAuth.verifyIdToken(msg.token.trim());
+          const dbUser = await getOrCreateUser({
+            uid: decoded.uid,
+            email: decoded.email ?? `${decoded.uid}@cinevault.local`,
+            displayName: decoded.name || (decoded.email ? decoded.email.split('@')[0] : 'CineVault User'),
+            avatarUrl: decoded.picture ?? null,
+          });
+          authedUserId = dbUser.id;
+          clearTimeout(authTimeout);
+          let set = wsClientsByUserId.get(dbUser.id);
+          if (!set) {
+            set = new Set();
+            wsClientsByUserId.set(dbUser.id, set);
+          }
+          set.add(ws);
+          if (ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify({ type: 'auth:ok', userId: dbUser.id }));
+          }
+        }
+      } catch {
+        if (ws.readyState === ws.OPEN) {
+          ws.close(4003, 'Invalid authentication token');
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      clearTimeout(authTimeout);
+      if (authedUserId) {
+        const set = wsClientsByUserId.get(authedUserId);
+        if (set) {
+          set.delete(ws);
+          if (set.size === 0) {
+            wsClientsByUserId.delete(authedUserId);
+          }
+        }
+      }
+    });
+  });
+
+  server.on('upgrade', (request, socket, head) => {
+    try {
+      const host = request.headers.host ?? 'localhost:3000';
+      const parsedUrl = new URL(request.url ?? '/', `http://${host}`);
+      if (parsedUrl.pathname === '/ws/messages') {
+        dmWss.handleUpgrade(request, socket, head, (ws) => {
+          dmWss.emit('connection', ws, request);
+        });
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
 
   if (!isProd) {
     const vite = await createViteServer({

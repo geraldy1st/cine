@@ -27,6 +27,44 @@ export interface UserProfile {
   createdAt: string;
 }
 
+export interface PublicUserSummaryDTO {
+  id: string;
+  displayName: string;
+  handle: string;
+  avatarUrl: string | null;
+  publicCount: number;
+  clipCount: number;
+  movieCount: number;
+  podcastCount: number;
+  followerCount: number;
+  followingCount: number;
+  isFollowing: boolean;
+  previewPosters: string[];
+  isSelf?: boolean;
+}
+
+export interface PublicUserProfileDTO {
+  user: PublicUserSummaryDTO & {
+    joinedAt: string;
+  };
+  items: MediaItemDTO[];
+}
+
+export interface DirectMessageDTO {
+  id: string;
+  senderId: string;
+  recipientId: string;
+  body: string;
+  readAt: string | null;
+  createdAt: string;
+}
+
+export interface ConversationThreadDTO {
+  partner: PublicUserSummaryDTO;
+  lastMessage: DirectMessageDTO;
+  unreadCount: number;
+}
+
 export interface MediaTrackDTO {
   id: string;
   mediaItemId: string | null;
@@ -218,4 +256,4 @@ export interface AdminOverviewDTO {
   }>;
 }
 
-export type AppView = 'home' | 'clips' | 'library' | 'profile' | 'admin';
+export type AppView = 'home' | 'search' | 'clips' | 'library' | 'profile' | 'admin';

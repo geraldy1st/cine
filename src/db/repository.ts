@@ -1,9 +1,10 @@
-import { and, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   auditLogs,
   collectionItems,
   collections,
+  directMessages,
   episodes,
   favorites,
   mediaItems,
@@ -12,6 +13,7 @@ import {
   seasons,
   streamSessions,
   uploadJobs,
+  userFollows,
   users,
   watchProgress,
   type MediaType,
@@ -1653,6 +1655,633 @@ export async function deleteSubtitleTrackRecord(mediaItemId: string, trackId: st
     return deleted ?? null;
   } catch (error) {
     wrapDbError('deleteSubtitleTrackRecord', error);
+  }
+}
+
+function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, '\\$&');
+}
+
+function buildUserHandle(displayName: string): string {
+  const slug = displayName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '')
+    .slice(0, 26);
+  return `@${slug || 'cinevaultuser'}`;
+}
+
+async function hydrateMediaItemsForViewer(
+  rawItems: Array<typeof mediaItems.$inferSelect>,
+  viewerUserId?: string | null,
+  isAdmin = false,
+) {
+  if (rawItems.length === 0) return [];
+  const itemIdsList = rawItems.map((i) => i.id);
+  const ownerIdsList = [...new Set(rawItems.map((i) => i.userId))];
+
+  const [seasonRows, episodeRows, trackRows, ownerRows, favRows, progressRows] = await Promise.all([
+    db.select().from(seasons).where(inArray(seasons.seriesId, itemIdsList)).orderBy(seasons.seasonNumber),
+    db.select().from(episodes).where(inArray(episodes.seriesId, itemIdsList)).orderBy(episodes.episodeNumber),
+    db.select().from(mediaTracks).where(inArray(mediaTracks.mediaItemId, itemIdsList)),
+    db.select({ id: users.id, displayName: users.displayName }).from(users).where(inArray(users.id, ownerIdsList)),
+    viewerUserId
+      ? db.select().from(favorites).where(and(eq(favorites.userId, viewerUserId), inArray(favorites.mediaItemId, itemIdsList)))
+      : Promise.resolve([]),
+    viewerUserId
+      ? db
+          .select()
+          .from(watchProgress)
+          .where(eq(watchProgress.userId, viewerUserId))
+          .orderBy(desc(watchProgress.lastWatchedAt))
+      : Promise.resolve([]),
+  ]);
+
+  const ownerNameMap = new Map(ownerRows.map((u) => [u.id, u.displayName]));
+  const favSet = new Set(favRows.map((f) => f.mediaItemId));
+  const progressByItem = new Map<string, (typeof progressRows)[number]>();
+  const progressByEp = new Map<string, (typeof progressRows)[number]>();
+  for (const p of progressRows) {
+    if (p.episodeId) {
+      if (!progressByEp.has(p.episodeId)) progressByEp.set(p.episodeId, p);
+    } else if (p.mediaItemId) {
+      if (!progressByItem.has(p.mediaItemId)) progressByItem.set(p.mediaItemId, p);
+    }
+  }
+
+  return rawItems.map((item) => {
+    const isOwner = Boolean(viewerUserId && item.userId === viewerUserId);
+    const prog = progressByItem.get(item.id);
+    const itemSeasons = seasonRows
+      .filter((s) => s.seriesId === item.id)
+      .map((s) => ({
+        id: s.id,
+        seriesId: s.seriesId,
+        seasonNumber: s.seasonNumber,
+        title: s.title,
+        overview: s.overview,
+        posterUrl: s.posterUrl,
+        releaseYear: s.releaseYear,
+        episodes: episodeRows
+          .filter((e) => e.seasonId === s.id)
+          .map((e) => {
+            const epProg = progressByEp.get(e.id);
+            return {
+              id: e.id,
+              seasonId: e.seasonId,
+              seriesId: e.seriesId,
+              episodeNumber: e.episodeNumber,
+              title: e.title,
+              overview: e.overview,
+              runtimeMinutes: e.runtimeMinutes,
+              stillUrl: e.stillUrl,
+              resolution: e.resolution,
+              videoCodec: e.videoCodec,
+              containerFormat: e.containerFormat,
+              fileSizeBytes: e.fileSizeBytes,
+              storageKey: isOwner || isAdmin ? e.storageKey : null,
+              airDate: e.airDate,
+              progress: epProg
+                ? {
+                    id: epProg.id,
+                    mediaItemId: epProg.mediaItemId,
+                    episodeId: epProg.episodeId,
+                    positionSeconds: epProg.positionSeconds,
+                    durationSeconds: epProg.durationSeconds,
+                    percentComplete: Number(epProg.percentComplete),
+                    completed: epProg.completed,
+                    lastWatchedAt: epProg.lastWatchedAt.toISOString(),
+                  }
+                : null,
+            };
+          }),
+      }));
+
+    return {
+      id: item.id,
+      userId: item.userId,
+      serverId: null,
+      serverName: isOwner ? 'My Library' : 'Shared Library',
+      serverType: null,
+      externalId: null,
+      mediaType: item.mediaType,
+      title: item.title,
+      originalTitle: item.originalTitle,
+      overview: item.overview,
+      releaseYear: item.releaseYear,
+      runtimeMinutes: item.runtimeMinutes,
+      rating: item.rating,
+      contentRating: item.contentRating,
+      genres: item.genres,
+      language: item.language,
+      posterUrl: item.posterUrl,
+      backdropUrl: item.backdropUrl,
+      trailerUrl: item.trailerUrl,
+      resolution: item.resolution,
+      videoCodec: item.videoCodec,
+      audioCodec: item.audioCodec,
+      containerFormat: item.containerFormat,
+      fileSizeBytes: item.fileSizeBytes,
+      storageKey: isOwner || isAdmin ? item.storageKey : null,
+      isFeatured: item.isFeatured,
+      isPublic: Boolean(item.isPublic),
+      canEdit: isOwner || isAdmin,
+      ownerName: isOwner ? 'You' : ownerNameMap.get(item.userId) ?? 'Community Member',
+      metadataSource: item.metadataSource,
+      isFavorite: favSet.has(item.id),
+      hasPlayableSource: Boolean(item.storageKey && item.storageKey.trim().length > 0),
+      progress: prog
+        ? {
+            id: prog.id,
+            mediaItemId: prog.mediaItemId,
+            episodeId: prog.episodeId,
+            positionSeconds: prog.positionSeconds,
+            durationSeconds: prog.durationSeconds,
+            percentComplete: Number(prog.percentComplete),
+            completed: prog.completed,
+            lastWatchedAt: prog.lastWatchedAt.toISOString(),
+          }
+        : null,
+      seasons: itemSeasons,
+      tracks: trackRows.filter((t) => t.mediaItemId === item.id),
+      createdAt: item.createdAt.toISOString(),
+    };
+  });
+}
+
+async function hydrateUserSummaries(
+  targetUsers: Array<{ id: string; displayName: string; avatarUrl: string | null }>,
+  viewerUserId?: string | null,
+) {
+  if (targetUsers.length === 0) return [];
+  const userIds = targetUsers.map((u) => u.id);
+
+  const [userPublicItems, followerRows, followingRows] = await Promise.all([
+    db
+      .select({
+        userId: mediaItems.userId,
+        mediaType: mediaItems.mediaType,
+        posterUrl: mediaItems.posterUrl,
+        backdropUrl: mediaItems.backdropUrl,
+        isPublic: mediaItems.isPublic,
+      })
+      .from(mediaItems)
+      .where(
+        and(
+          inArray(mediaItems.userId, userIds),
+          viewerUserId
+            ? or(eq(mediaItems.isPublic, true), eq(mediaItems.userId, viewerUserId))
+            : eq(mediaItems.isPublic, true),
+        ),
+      )
+      .orderBy(desc(mediaItems.createdAt)),
+    db
+      .select({ followerId: userFollows.followerId, followingId: userFollows.followingId })
+      .from(userFollows)
+      .where(inArray(userFollows.followingId, userIds)),
+    db
+      .select({ followerId: userFollows.followerId, followingId: userFollows.followingId })
+      .from(userFollows)
+      .where(inArray(userFollows.followerId, userIds)),
+  ]);
+
+  const followerCounts = new Map<string, number>();
+  const viewerFollowingSet = new Set<string>();
+  for (const row of followerRows) {
+    followerCounts.set(row.followingId, (followerCounts.get(row.followingId) ?? 0) + 1);
+    if (viewerUserId && row.followerId === viewerUserId) {
+      viewerFollowingSet.add(row.followingId);
+    }
+  }
+
+  const followingCounts = new Map<string, number>();
+  for (const row of followingRows) {
+    followingCounts.set(row.followerId, (followingCounts.get(row.followerId) ?? 0) + 1);
+  }
+
+  return targetUsers.map((u) => {
+    const isSelf = Boolean(viewerUserId && u.id === viewerUserId);
+    const visibleForUser = userPublicItems.filter(
+      (i) => i.userId === u.id && (i.isPublic || isSelf),
+    );
+    const publicOnlyCount = userPublicItems.filter((i) => i.userId === u.id && i.isPublic).length;
+    const previewPosters = visibleForUser
+      .map((i) => i.posterUrl || i.backdropUrl)
+      .filter((src): src is string => Boolean(src))
+      .slice(0, 3);
+    return {
+      id: u.id,
+      displayName: u.displayName,
+      handle: buildUserHandle(u.displayName),
+      avatarUrl: u.avatarUrl,
+      publicCount: isSelf ? visibleForUser.length : publicOnlyCount,
+      clipCount: visibleForUser.filter((i) => i.mediaType === 'clip').length,
+      movieCount: visibleForUser.filter((i) => i.mediaType === 'movie').length,
+      podcastCount: visibleForUser.filter((i) => i.mediaType === 'podcast').length,
+      followerCount: followerCounts.get(u.id) ?? 0,
+      followingCount: followingCounts.get(u.id) ?? 0,
+      isFollowing: viewerFollowingSet.has(u.id),
+      previewPosters,
+      isSelf,
+    };
+  });
+}
+
+export async function searchUsersAndMedia(input: {
+  query: string;
+  viewerUserId?: string | null;
+  isAdmin?: boolean;
+  mediaType?: MediaType | 'all';
+}) {
+  try {
+    const rawQ = input.query.trim();
+    const cleanedUserQ = rawQ.replace(/^@+/, '').trim();
+    const handleNeedle = cleanedUserQ.toLowerCase().replace(/[^a-z0-9]+/g, '');
+
+    const userWhere = cleanedUserQ
+      ? handleNeedle
+        ? or(
+            ilike(users.displayName, `%${escapeLikePattern(cleanedUserQ)}%`),
+            ilike(
+              sql`regexp_replace(lower(${users.displayName}), '[^a-z0-9]+', '', 'g')`,
+              `%${escapeLikePattern(handleNeedle)}%`,
+            ),
+          )
+        : ilike(users.displayName, `%${escapeLikePattern(cleanedUserQ)}%`)
+      : undefined;
+
+    const matchedUsers = await db
+      .select({
+        id: users.id,
+        displayName: users.displayName,
+        avatarUrl: users.avatarUrl,
+        createdAt: users.createdAt,
+      })
+      .from(users)
+      .where(userWhere)
+      .orderBy(desc(users.createdAt))
+      .limit(24);
+
+    const userIds = matchedUsers.map((u) => u.id);
+    const hydratedSummaries = await hydrateUserSummaries(matchedUsers, input.viewerUserId);
+    const userSummaries = [...hydratedSummaries].sort(
+      (a, b) => b.followerCount + b.publicCount - (a.followerCount + a.publicCount),
+    );
+
+    const visibilityCond = input.viewerUserId
+      ? or(eq(mediaItems.isPublic, true), eq(mediaItems.userId, input.viewerUserId))
+      : eq(mediaItems.isPublic, true);
+
+    const typeCond =
+      input.mediaType && input.mediaType !== 'all'
+        ? eq(mediaItems.mediaType, input.mediaType)
+        : undefined;
+
+    const textPattern = rawQ ? `%${escapeLikePattern(rawQ)}%` : null;
+    const textCond = textPattern
+      ? userIds.length > 0
+        ? or(
+            ilike(mediaItems.title, textPattern),
+            ilike(mediaItems.overview, textPattern),
+            ilike(sql`array_to_string(${mediaItems.genres}, ' ')`, textPattern),
+            inArray(mediaItems.userId, userIds),
+          )
+        : or(
+            ilike(mediaItems.title, textPattern),
+            ilike(mediaItems.overview, textPattern),
+            ilike(sql`array_to_string(${mediaItems.genres}, ' ')`, textPattern),
+          )
+      : undefined;
+
+    const mediaFilters = [visibilityCond, typeCond, textCond].filter(
+      (c): c is NonNullable<typeof c> => Boolean(c),
+    );
+
+    const matchedMedia = await db
+      .select()
+      .from(mediaItems)
+      .where(and(...mediaFilters))
+      .orderBy(desc(mediaItems.createdAt))
+      .limit(40);
+
+    const hydratedItems = await hydrateMediaItemsForViewer(
+      matchedMedia,
+      input.viewerUserId,
+      Boolean(input.isAdmin),
+    );
+
+    return {
+      users: userSummaries,
+      items: hydratedItems,
+    };
+  } catch (error) {
+    wrapDbError('searchUsersAndMedia', error);
+  }
+}
+
+export async function getPublicUserProfile(input: {
+  targetUserId: string;
+  viewerUserId?: string | null;
+  isAdmin?: boolean;
+}) {
+  try {
+    const [target] = await db
+      .select({
+        id: users.id,
+        displayName: users.displayName,
+        avatarUrl: users.avatarUrl,
+        createdAt: users.createdAt,
+      })
+      .from(users)
+      .where(eq(users.id, input.targetUserId))
+      .limit(1);
+
+    if (!target) return null;
+
+    const isSelf = Boolean(input.viewerUserId && target.id === input.viewerUserId);
+    const [rawItems, summaries] = await Promise.all([
+      db
+        .select()
+        .from(mediaItems)
+        .where(
+          isSelf
+            ? eq(mediaItems.userId, target.id)
+            : and(eq(mediaItems.userId, target.id), eq(mediaItems.isPublic, true)),
+        )
+        .orderBy(desc(mediaItems.createdAt)),
+      hydrateUserSummaries([target], input.viewerUserId),
+    ]);
+
+    const hydrated = await hydrateMediaItemsForViewer(
+      rawItems,
+      input.viewerUserId,
+      Boolean(input.isAdmin),
+    );
+
+    const baseSummary = summaries[0]!;
+    return {
+      user: {
+        ...baseSummary,
+        joinedAt: target.createdAt.toISOString(),
+      },
+      items: hydrated,
+    };
+  } catch (error) {
+    wrapDbError('getPublicUserProfile', error);
+  }
+}
+
+export async function toggleUserFollow(followerId: string, targetUserId: string) {
+  try {
+    if (followerId === targetUserId) {
+      return { error: 'You cannot follow yourself.' as const };
+    }
+    const [targetUser] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.id, targetUserId))
+      .limit(1);
+    if (!targetUser) {
+      return { notFound: true as const };
+    }
+
+    const existing = await db
+      .select()
+      .from(userFollows)
+      .where(
+        and(eq(userFollows.followerId, followerId), eq(userFollows.followingId, targetUserId)),
+      )
+      .limit(1);
+
+    let isFollowing: boolean;
+    if (existing[0]) {
+      await db.delete(userFollows).where(eq(userFollows.id, existing[0].id));
+      isFollowing = false;
+    } else {
+      await db.insert(userFollows).values({ followerId, followingId: targetUserId });
+      isFollowing = true;
+    }
+
+    const [followersOfTarget, followingOfTarget] = await Promise.all([
+      db.select({ id: userFollows.id }).from(userFollows).where(eq(userFollows.followingId, targetUserId)),
+      db.select({ id: userFollows.id }).from(userFollows).where(eq(userFollows.followerId, targetUserId)),
+    ]);
+
+    return {
+      isFollowing,
+      followerCount: followersOfTarget.length,
+      followingCount: followingOfTarget.length,
+    };
+  } catch (error) {
+    wrapDbError('toggleUserFollow', error);
+  }
+}
+
+export async function getFollowList(input: {
+  targetUserId: string;
+  kind: 'followers' | 'following';
+  viewerUserId?: string | null;
+}) {
+  try {
+    const rows =
+      input.kind === 'followers'
+        ? await db
+            .select({ userId: userFollows.followerId })
+            .from(userFollows)
+            .where(eq(userFollows.followingId, input.targetUserId))
+            .orderBy(desc(userFollows.createdAt))
+        : await db
+            .select({ userId: userFollows.followingId })
+            .from(userFollows)
+            .where(eq(userFollows.followerId, input.targetUserId))
+            .orderBy(desc(userFollows.createdAt));
+
+    const ids = rows.map((r) => r.userId);
+    if (ids.length === 0) return [];
+
+    const userRows = await db
+      .select({ id: users.id, displayName: users.displayName, avatarUrl: users.avatarUrl })
+      .from(users)
+      .where(inArray(users.id, ids));
+
+    const summaries = await hydrateUserSummaries(userRows, input.viewerUserId);
+    const byId = new Map(summaries.map((s) => [s.id, s]));
+    return ids.map((id) => byId.get(id)).filter((s): s is NonNullable<typeof s> => Boolean(s));
+  } catch (error) {
+    wrapDbError('getFollowList', error);
+  }
+}
+
+export async function listUserConversations(userId: string) {
+  try {
+    const allMsgs = await db
+      .select()
+      .from(directMessages)
+      .where(or(eq(directMessages.senderId, userId), eq(directMessages.recipientId, userId)))
+      .orderBy(desc(directMessages.createdAt))
+      .limit(500);
+
+    const partnerIds: string[] = [];
+    const seenPartners = new Set<string>();
+    const lastMsgByPartner = new Map<string, typeof directMessages.$inferSelect>();
+    const unreadByPartner = new Map<string, number>();
+
+    for (const msg of allMsgs) {
+      const partnerId = msg.senderId === userId ? msg.recipientId : msg.senderId;
+      if (!seenPartners.has(partnerId)) {
+        seenPartners.add(partnerId);
+        partnerIds.push(partnerId);
+        lastMsgByPartner.set(partnerId, msg);
+      }
+      if (msg.recipientId === userId && !msg.readAt) {
+        unreadByPartner.set(partnerId, (unreadByPartner.get(partnerId) ?? 0) + 1);
+      }
+    }
+
+    if (partnerIds.length === 0) {
+      return { threads: [], unreadTotal: 0 };
+    }
+
+    const partnerRows = await db
+      .select({ id: users.id, displayName: users.displayName, avatarUrl: users.avatarUrl })
+      .from(users)
+      .where(inArray(users.id, partnerIds));
+
+    const hydratedPartners = await hydrateUserSummaries(partnerRows, userId);
+    const partnerMap = new Map(hydratedPartners.map((p) => [p.id, p]));
+
+    let unreadTotal = 0;
+    const threads = partnerIds
+      .map((pid) => {
+        const partner = partnerMap.get(pid);
+        const last = lastMsgByPartner.get(pid);
+        if (!partner || !last) return null;
+        const unreadCount = unreadByPartner.get(pid) ?? 0;
+        unreadTotal += unreadCount;
+        return {
+          partner,
+          lastMessage: {
+            id: last.id,
+            senderId: last.senderId,
+            recipientId: last.recipientId,
+            body: last.body,
+            readAt: last.readAt ? last.readAt.toISOString() : null,
+            createdAt: last.createdAt.toISOString(),
+          },
+          unreadCount,
+        };
+      })
+      .filter((t): t is NonNullable<typeof t> => Boolean(t));
+
+    return { threads, unreadTotal };
+  } catch (error) {
+    wrapDbError('listUserConversations', error);
+  }
+}
+
+export async function getConversationMessages(userId: string, partnerId: string) {
+  try {
+    const [partnerRow] = await db
+      .select({ id: users.id, displayName: users.displayName, avatarUrl: users.avatarUrl })
+      .from(users)
+      .where(eq(users.id, partnerId))
+      .limit(1);
+
+    if (!partnerRow) return null;
+
+    await db
+      .update(directMessages)
+      .set({ readAt: new Date() })
+      .where(
+        and(
+          eq(directMessages.senderId, partnerId),
+          eq(directMessages.recipientId, userId),
+          isNull(directMessages.readAt),
+        ),
+      );
+
+    const [msgs, summaries] = await Promise.all([
+      db
+        .select()
+        .from(directMessages)
+        .where(
+          or(
+            and(eq(directMessages.senderId, userId), eq(directMessages.recipientId, partnerId)),
+            and(eq(directMessages.senderId, partnerId), eq(directMessages.recipientId, userId)),
+          ),
+        )
+        .orderBy(asc(directMessages.createdAt))
+        .limit(200),
+      hydrateUserSummaries([partnerRow], userId),
+    ]);
+
+    return {
+      partner: summaries[0]!,
+      messages: msgs.map((m) => ({
+        id: m.id,
+        senderId: m.senderId,
+        recipientId: m.recipientId,
+        body: m.body,
+        readAt: m.readAt ? m.readAt.toISOString() : null,
+        createdAt: m.createdAt.toISOString(),
+      })),
+    };
+  } catch (error) {
+    wrapDbError('getConversationMessages', error);
+  }
+}
+
+export async function markConversationRead(userId: string, partnerId: string) {
+  try {
+    await db
+      .update(directMessages)
+      .set({ readAt: new Date() })
+      .where(
+        and(
+          eq(directMessages.senderId, partnerId),
+          eq(directMessages.recipientId, userId),
+          isNull(directMessages.readAt),
+        ),
+      );
+  } catch (error) {
+    wrapDbError('markConversationRead', error);
+  }
+}
+
+export async function sendDirectMessage(senderId: string, recipientId: string, body: string) {
+  try {
+    if (senderId === recipientId) {
+      return { error: 'You cannot send a private message to yourself.' as const };
+    }
+    const [recipient] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.id, recipientId))
+      .limit(1);
+    if (!recipient) {
+      return { notFound: true as const };
+    }
+
+    const [created] = await db
+      .insert(directMessages)
+      .values({
+        senderId,
+        recipientId,
+        body,
+      })
+      .returning();
+
+    return {
+      message: {
+        id: created.id,
+        senderId: created.senderId,
+        recipientId: created.recipientId,
+        body: created.body,
+        readAt: created.readAt ? created.readAt.toISOString() : null,
+        createdAt: created.createdAt.toISOString(),
+      },
+    };
+  } catch (error) {
+    wrapDbError('sendDirectMessage', error);
   }
 }
 

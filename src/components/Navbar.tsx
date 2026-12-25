@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Clapperboard, FolderOpen, Home, User } from 'lucide-react';
+import { Clapperboard, FolderOpen, Home, MessageCircle, Search, User } from 'lucide-react';
 import type { AppView, UserProfile } from '../types/media.ts';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 
@@ -7,6 +7,8 @@ interface NavbarProps {
   activeView: AppView;
   onNavigate: (view: AppView) => void;
   user: UserProfile | null;
+  unreadMessages?: number;
+  onOpenMessages?: () => void;
   onOpenAuth: () => void;
 }
 
@@ -16,12 +18,20 @@ const NAV_ITEMS: Array<{
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: 'home', label: 'Home', icon: Home },
+  { id: 'search', label: 'Search', icon: Search },
   { id: 'clips', label: 'Clips', icon: Clapperboard },
   { id: 'library', label: 'Library', icon: FolderOpen },
   { id: 'profile', label: 'Profile', icon: User },
 ];
 
-export function Navbar({ activeView, onNavigate, user, onOpenAuth }: NavbarProps) {
+export function Navbar({
+  activeView,
+  onNavigate,
+  user,
+  unreadMessages = 0,
+  onOpenMessages,
+  onOpenAuth,
+}: NavbarProps) {
   const [scrolled, setScrolled] = useState(false);
 
   useEffect(() => {
@@ -70,7 +80,26 @@ export function Navbar({ activeView, onNavigate, user, onOpenAuth }: NavbarProps
             })}
           </nav>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            {onOpenMessages && (
+              <button
+                type="button"
+                onClick={onOpenMessages}
+                aria-label={
+                  unreadMessages > 0
+                    ? `Private messages (${unreadMessages} unread)`
+                    : 'Private messages'
+                }
+                className="relative min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[#D4D4D8] hover:text-white hover:bg-white/8 transition-colors cursor-pointer"
+              >
+                <MessageCircle className="w-5 h-5" />
+                {unreadMessages > 0 && (
+                  <span className="absolute top-1.5 right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-[#E11D48] text-white text-[10px] font-bold flex items-center justify-center tabular-nums leading-none">
+                    {unreadMessages > 99 ? '99+' : unreadMessages}
+                  </span>
+                )}
+              </button>
+            )}
             <PWAInstallButton />
             {!user && (
               <button
@@ -85,12 +114,12 @@ export function Navbar({ activeView, onNavigate, user, onOpenAuth }: NavbarProps
         </div>
       </header>
 
-      {/* Mobile compact bottom bar (4 destinations: Home, Clips, Library, Profile) */}
+      {/* Mobile compact bottom bar (5 destinations: Home, Search, Clips, Library, Profile) */}
       <nav
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#09090B]/95 backdrop-blur-md border-t border-white/10"
         aria-label="Mobile navigation"
       >
-        <div className="grid grid-cols-4 items-center h-14 px-1">
+        <div className="grid grid-cols-5 items-center h-14 px-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active =
