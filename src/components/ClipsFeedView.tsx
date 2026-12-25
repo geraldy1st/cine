@@ -233,7 +233,7 @@ function ClipSlide({
 
         <div className="absolute bottom-4 left-4 right-20 z-10 text-left">
           <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#E4E4E7]/90 font-medium">
-            <span>{clip.ownerName || 'CINEVAULT'}</span>
+            <span>{clip.ownerName || 'MOGU'}</span>
             <span aria-hidden="true">·</span>
             <span className="font-mono tabular-nums">
               {isVideoStream && durationSec > 0

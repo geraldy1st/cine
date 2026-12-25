@@ -322,7 +322,7 @@ async function fetchJsonWithTimeout<T>(url: string, headers: Record<string, stri
       redirect: 'error',
       headers: {
         Accept: 'application/json',
-        'User-Agent': 'CineVaultMetadataBot/1.0 (+https://cinevault.local)',
+        'User-Agent': 'MoguMetadataBot/1.0 (+https://mogu.local)',
         ...headers,
       },
     });
@@ -414,7 +414,7 @@ async function enrichFromTvMaze(imdbId: string): Promise<Partial<ImdbMetadataDTO
       signal: controller.signal,
       headers: {
         Accept: 'application/json',
-        'User-Agent': 'CineVaultMetadataBot/1.0 (+https://cinevault.local)',
+        'User-Agent': 'MoguMetadataBot/1.0 (+https://mogu.local)',
       },
     });
     if (!res.ok) return null;

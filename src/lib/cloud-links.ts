@@ -115,7 +115,7 @@ export function parseCloudStreamLink(rawInput: string): ParsedCloudLink {
       renderMode: isHls ? 'hls' : 'video',
       originalUrl: trimmed,
       playbackUrl: direct.toString(),
-      hint: 'Converted to a direct Dropbox stream (raw=1) for CINEVAULT player controls & resume.',
+      hint: 'Converted to a direct Dropbox stream (raw=1) for MOGU player controls & resume.',
     };
   }
 
@@ -180,7 +180,7 @@ export function parseCloudStreamLink(rawInput: string): ParsedCloudLink {
       renderMode: pathname.toLowerCase().endsWith('.m3u8') ? 'hls' : 'video',
       originalUrl: trimmed,
       playbackUrl: parsed.toString(),
-      hint: 'Direct pCloud CDN link streams natively in CINEVAULT player.',
+      hint: 'Direct pCloud CDN link streams natively in MOGU player.',
     };
   }
 
@@ -211,7 +211,7 @@ export function parseCloudStreamLink(rawInput: string): ParsedCloudLink {
       fileId: code,
       pcloudRegion: region,
       needsServerResolve: true,
-      hint: 'CINEVAULT resolves the pCloud public link to a direct video stream when playback starts.',
+      hint: 'MOGU resolves the pCloud public link to a direct video stream when playback starts.',
     };
   }
 
@@ -251,7 +251,7 @@ export function parseCloudStreamLink(rawInput: string): ParsedCloudLink {
       kdriveDriveId: driveId,
       kdriveShareToken: shareToken,
       needsServerResolve: true,
-      hint: 'CINEVAULT resolves the kDrive public link to a direct video stream when playback starts.',
+      hint: 'MOGU resolves the kDrive public link to a direct video stream when playback starts.',
     };
   }
 
@@ -337,7 +337,7 @@ export function parseCloudStreamLink(rawInput: string): ParsedCloudLink {
       renderMode: 'hls',
       originalUrl: trimmed,
       playbackUrl: parsed.toString(),
-      hint: 'Adaptive HLS stream with automatic quality switching in CINEVAULT player.',
+      hint: 'Adaptive HLS stream with automatic quality switching in MOGU player.',
     };
   }
 

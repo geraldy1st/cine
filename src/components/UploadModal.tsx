@@ -1352,7 +1352,7 @@ export function UploadModal({
                           ? 'Embedded player'
                           : detected.renderMode === 'hls'
                             ? 'Adaptive HLS player'
-                            : 'Direct CINEVAULT player'}
+                            : 'Direct MOGU player'}
                         {runtimeMinutes ? ` · ${runtimeMinutes}m` : fetchingPreview ? ' · Detecting duration...' : ''}
                       </span>
                       <p className="text-[11px] text-emerald-200/80 mt-0.5">{detected.hint}</p>

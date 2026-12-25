@@ -1667,7 +1667,7 @@ function buildUserHandle(displayName: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '')
     .slice(0, 26);
-  return `@${slug || 'cinevaultuser'}`;
+  return `@${slug || 'moguuser'}`;
 }
 
 async function hydrateMediaItemsForViewer(

@@ -43,8 +43,8 @@ export const requireAuth = async (
     req.firebaseUser = decoded;
     const dbUser = await getOrCreateUser({
       uid: decoded.uid,
-      email: decoded.email ?? `${decoded.uid}@cinevault.local`,
-      displayName: decoded.name || (decoded.email ? decoded.email.split('@')[0] : 'CineVault User'),
+      email: decoded.email ?? `${decoded.uid}@mogu.local`,
+      displayName: decoded.name || (decoded.email ? decoded.email.split('@')[0] : 'MOGU User'),
       avatarUrl: decoded.picture ?? null,
     });
     req.dbUser = dbUser;
@@ -77,8 +77,8 @@ export const optionalAuth = async (
     req.firebaseUser = decoded;
     const dbUser = await getOrCreateUser({
       uid: decoded.uid,
-      email: decoded.email ?? `${decoded.uid}@cinevault.local`,
-      displayName: decoded.name || (decoded.email ? decoded.email.split('@')[0] : 'CineVault User'),
+      email: decoded.email ?? `${decoded.uid}@mogu.local`,
+      displayName: decoded.name || (decoded.email ? decoded.email.split('@')[0] : 'MOGU User'),
       avatarUrl: decoded.picture ?? null,
     });
     req.dbUser = dbUser;

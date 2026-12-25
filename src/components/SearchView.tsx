@@ -48,7 +48,7 @@ interface SearchViewProps {
 
 function getInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return 'CV';
+  if (parts.length === 0) return 'MG';
   if (parts.length === 1) return parts[0]!.slice(0, 2).toUpperCase();
   return `${parts[0]![0] ?? ''}${parts[1]![0] ?? ''}`.toUpperCase();
 }
@@ -443,7 +443,7 @@ export function SearchView({
                     <span className="text-sm text-[#A1A1AA] font-mono">{profileUser.handle}</span>
                   </div>
                   <p className="mt-1 text-xs text-[#71717A]">
-                    {profileUser.isSelf ? 'Your profile' : 'Creator on CINEVAULT'}
+                    {profileUser.isSelf ? 'Your profile' : 'Creator on MOGU'}
                     <span aria-hidden="true"> · </span>
                     Joined {joinedFormatted}
                   </p>
@@ -797,7 +797,7 @@ export function SearchView({
                         found ?? {
                           id: entry.userId,
                           displayName: entry.label,
-                          handle: entry.sublabel ?? '@cinevaultuser',
+                          handle: entry.sublabel ?? '@moguuser',
                           avatarUrl: entry.avatarUrl ?? null,
                           publicCount: 0,
                           clipCount: 0,

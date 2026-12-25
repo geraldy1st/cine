@@ -15,8 +15,8 @@ export default defineConfig(() => {
         includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'icon.svg'],
         manifest: {
           id: '/',
-          name: 'CINEVAULT',
-          short_name: 'CINEVAULT',
+          name: 'MOGU',
+          short_name: 'MOGU',
           description:
             'Personal cinematic streaming platform where you control your own media servers, storage, and video library.',
           theme_color: '#09090B',

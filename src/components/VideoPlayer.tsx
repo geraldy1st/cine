@@ -437,7 +437,7 @@ export function VideoPlayer({
             ? item.title
             : item.mediaType === 'podcast'
               ? 'Podcast'
-              : 'CINEVAULT',
+              : 'MOGU',
           album:
             episode && episodeSeasonNumber
               ? `${item.title} · Season ${episodeSeasonNumber}`

@@ -36,6 +36,7 @@ import { LibraryView } from './components/LibraryView.tsx';
 import { ProfileView } from './components/ProfileView.tsx';
 import { AdminDashboardView } from './components/AdminDashboardView.tsx';
 import { MessagesModal, type WsDmEvent } from './components/MessagesModal.tsx';
+import { MoguLogo } from './components/MoguLogo.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 
 interface ActivePlayback {
@@ -912,7 +913,7 @@ export default function App() {
                       {publicShared.length > 0 && (
                         <MediaRow
                           title="Public Videos"
-                          subtitle="Shared by users for everyone on CINEVAULT to watch"
+                          subtitle="Shared by users for everyone on MOGU to watch"
                           items={publicShared}
                           onSelect={setSelectedItem}
                           onPlay={(item) => handlePlay(item)}
@@ -1027,7 +1028,7 @@ export default function App() {
       {/* Quiet Footer */}
       <footer className="hidden md:block border-t border-white/6 py-8 px-10">
         <div className="max-w-[1440px] mx-auto flex items-center justify-between text-xs text-[#71717A]">
-          <span className="font-display font-bold tracking-[0.14em] text-[#A1A1AA]">CINEVAULT</span>
+          <MoguLogo className="text-xs text-[#A1A1AA]" />
           <span>Self-owned media streaming · Metadata separated from video storage</span>
         </div>
       </footer>
@@ -1110,7 +1111,7 @@ export default function App() {
       <AuthModal
         open={authOpen}
         onClose={() => setAuthOpen(false)}
-        onSuccess={() => showToast('Signed in to CINEVAULT.')}
+        onSuccess={() => showToast('Signed in to MOGU.')}
       />
 
       <MessagesModal

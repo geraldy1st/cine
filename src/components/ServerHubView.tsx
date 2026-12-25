@@ -62,7 +62,7 @@ const SERVER_OPTIONS: Array<{
   {
     type: 'local_upload',
     label: 'Upload Vault',
-    description: 'Direct file upload inside CINEVAULT',
+    description: 'Direct file upload inside MOGU',
     placeholderUrl: 'https://local-vault.invalid',
   },
 ];
@@ -351,7 +351,7 @@ export function ServerHubView({
                   <input
                     value={bucket}
                     onChange={(e) => setBucket(e.target.value)}
-                    placeholder="my-cinevault-media"
+                    placeholder="my-mogu-media"
                     className="w-full px-3.5 py-2.5 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white font-mono focus:outline-none focus:border-[#E11D48]"
                   />
                 </div>

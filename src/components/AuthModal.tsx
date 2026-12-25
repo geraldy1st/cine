@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X, Loader2 } from 'lucide-react';
 import { resetPassword, signInWithEmail, signInWithGoogle, signUpWithEmail } from '../lib/firebase.ts';
+import { MoguLogo } from './MoguLogo.tsx';
 
 interface AuthModalProps {
   open: boolean;
@@ -90,9 +91,9 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
         </button>
 
         <div className="mb-6">
-          <p className="font-display text-xs font-semibold tracking-[0.14em] text-[#E11D48] mb-2">
-            CINEVAULT
-          </p>
+          <div className="mb-2 text-sm text-white">
+            <MoguLogo />
+          </div>
           <h2 id="auth-modal-title" className="font-display text-2xl font-bold text-white">
             {mode === 'signin'
               ? 'Welcome back'

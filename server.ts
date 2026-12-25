@@ -2439,8 +2439,8 @@ async function start() {
           const decoded = await adminAuth.verifyIdToken(msg.token.trim());
           const dbUser = await getOrCreateUser({
             uid: decoded.uid,
-            email: decoded.email ?? `${decoded.uid}@cinevault.local`,
-            displayName: decoded.name || (decoded.email ? decoded.email.split('@')[0] : 'CineVault User'),
+            email: decoded.email ?? `${decoded.uid}@mogu.local`,
+            displayName: decoded.name || (decoded.email ? decoded.email.split('@')[0] : 'MOGU User'),
             avatarUrl: decoded.picture ?? null,
           });
           authedUserId = dbUser.id;
@@ -2511,7 +2511,7 @@ async function start() {
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`CINEVAULT server listening on http://0.0.0.0:${PORT}`);
+    console.log(`MOGU server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

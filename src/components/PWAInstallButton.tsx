@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Download, Share, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall.ts';
+import { MoguLogo } from './MoguLogo.tsx';
 
 export function PWAInstallButton() {
   const { isInstallable, isInstalled, isIOS, isEmbedded, install } = usePWAInstall();
@@ -47,7 +48,10 @@ export function PWAInstallButton() {
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between gap-3 mb-3">
-                <h3 className="font-display text-base font-bold">Install CINEVAULT</h3>
+                <h3 className="font-display text-base font-bold flex items-center gap-1.5">
+                  <span>Install</span>
+                  <MoguLogo className="text-base" />
+                </h3>
                 <button
                   type="button"
                   onClick={() => setShowGuide(false)}

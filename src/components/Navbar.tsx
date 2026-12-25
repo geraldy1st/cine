@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Clapperboard, FolderOpen, Home, MessageCircle, Search, User } from 'lucide-react';
 import type { AppView, UserProfile } from '../types/media.ts';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
+import { MoguLogo } from './MoguLogo.tsx';
 
 interface NavbarProps {
   activeView: AppView;
@@ -53,9 +54,9 @@ export function Navbar({
           <button
             type="button"
             onClick={() => onNavigate('home')}
-            className="font-display text-lg font-extrabold tracking-[0.14em] text-[#F4F4F5] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="text-lg sm:text-xl text-[#F4F4F5] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            CINEVAULT
+            <MoguLogo />
           </button>
 
           <nav className="hidden md:flex items-center gap-7" aria-label="Primary navigation">
