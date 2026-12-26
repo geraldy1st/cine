@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Cloud,
@@ -10,9 +10,10 @@ import {
   Trash2,
   AlertCircle,
   Lock,
+  Tv,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
-import type { MediaServerDTO, ServerType } from '../types/media.ts';
+import type { MediaServerDTO, MediaType, ServerType } from '../types/media.ts';
 
 interface ServerHubViewProps {
   servers: MediaServerDTO[];
@@ -65,6 +66,22 @@ const SERVER_OPTIONS: Array<{
     description: 'Direct file upload inside MOGU',
     placeholderUrl: 'https://local-vault.invalid',
   },
+  {
+    type: 'youtube',
+    label: 'YouTube Channel',
+    description: 'Auto-sync via Data API v3',
+    placeholderUrl: 'https://www.youtube.com/@GameRaxOfficial',
+  },
+];
+
+const YOUTUBE_MEDIA_TYPE_OPTIONS: Array<{ value: MediaType; label: string }> = [
+  { value: 'movie', label: 'Movies' },
+  { value: 'clip', label: 'Clips' },
+  { value: 'personal', label: 'Personal' },
+  { value: 'podcast', label: 'Podcasts' },
+  { value: 'series', label: 'Series' },
+  { value: 'anime', label: 'Anime' },
+  { value: 'kids', label: 'Kids' },
 ];
 
 export function ServerHubView({
@@ -86,10 +103,38 @@ export function ServerHubView({
   const [region, setRegion] = useState('');
   const [accessKeyId, setAccessKeyId] = useState('');
   const [secretAccessKey, setSecretAccessKey] = useState('');
+  const [ytDefaultMediaType, setYtDefaultMediaType] = useState<MediaType>('movie');
+  const [ytAutoShortsAsClips, setYtAutoShortsAsClips] = useState(true);
+  const [ytMakePublic, setYtMakePublic] = useState(false);
+  const [ytApiStatus, setYtApiStatus] = useState<{ configured: boolean; syncIntervalHours: number } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [testingDraft, setTestingDraft] = useState(false);
   const [draftResult, setDraftResult] = useState<{ connected: boolean; message: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setYtApiStatus(null);
+      return;
+    }
+    let active = true;
+    void authFetch('/api/youtube/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { configured?: boolean; syncIntervalHours?: number } | null) => {
+        if (active && data && typeof data.configured === 'boolean') {
+          setYtApiStatus({
+            configured: data.configured,
+            syncIntervalHours: data.syncIntervalHours ?? 6,
+          });
+        }
+      })
+      .catch(() => {
+        // Ignore status check error
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAuthenticated]);
 
   const activeMeta = SERVER_OPTIONS.find((o) => o.type === serverType)!;
 
@@ -98,6 +143,13 @@ export function ServerHubView({
     if (serverType === 'jellyfin' || serverType === 'emby') return { apiKey: token };
     if (serverType === 'webdav') return { username, password };
     if (serverType === 's3') return { bucket, region, accessKeyId, secretAccessKey };
+    if (serverType === 'youtube') {
+      return {
+        defaultMediaType: ytDefaultMediaType,
+        autoShortsAsClips: ytAutoShortsAsClips ? 'true' : 'false',
+        makePublic: ytMakePublic ? 'true' : 'false',
+      };
+    }
     return {};
   };
 
@@ -151,12 +203,38 @@ export function ServerHubView({
           credentials: buildCredentials(),
         }),
       });
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json()) as { server?: MediaServerDTO; error?: string };
       if (!res.ok) {
         setDraftResult({ connected: false, message: data.error || 'Could not save server.' });
         return;
       }
-      onToast('Media server saved securely with encrypted credentials.', 'ok');
+
+      if (serverType === 'youtube' && data.server && ytApiStatus?.configured) {
+        onToast('YouTube channel saved. Importing videos now...', 'ok');
+        const syncRes = await authFetch(`/api/servers/${data.server.id}/sync`, { method: 'POST' });
+        const syncData = (await syncRes.json()) as {
+          importedCount?: number;
+          skippedExisting?: number;
+          hasMore?: boolean;
+          error?: string;
+        };
+        if (!syncRes.ok) {
+          onToast(syncData.error || 'Channel saved, but initial sync failed.', 'error');
+        } else {
+          const added = syncData.importedCount ?? 0;
+          onToast(
+            syncData.hasMore
+              ? `Synced ${added} videos from ${data.server.name}. Click Sync Channel again to continue importing older videos.`
+              : `Synced ${added} videos from ${data.server.name} (from the very first video).`,
+            'ok',
+          );
+        }
+      } else if (serverType === 'youtube') {
+        onToast('YouTube channel saved. Add YOUTUBE_API_KEY in Settings -> Secrets to start syncing.', 'ok');
+      } else {
+        onToast('Media server saved securely with encrypted credentials.', 'ok');
+      }
+
       setShowAdd(false);
       setName('');
       setBaseUrl('');
@@ -198,9 +276,24 @@ export function ServerHubView({
     setBusyId(server.id);
     try {
       const res = await authFetch(`/api/servers/${server.id}/sync`, { method: 'POST' });
-      const data = (await res.json()) as { importedCount?: number; error?: string };
+      const data = (await res.json()) as {
+        importedCount?: number;
+        skippedExisting?: number;
+        hasMore?: boolean;
+        error?: string;
+      };
       if (!res.ok) {
         onToast(data.error || 'Library sync failed.', 'error');
+      } else if (server.serverType === 'youtube') {
+        const added = data.importedCount ?? 0;
+        const skipped = data.skippedExisting ?? 0;
+        const moreNote = data.hasMore ? ' Click Sync Channel again to import the rest.' : '';
+        onToast(
+          added > 0
+            ? `Synced ${added} new video${added === 1 ? '' : 's'} from ${server.name}${skipped > 0 ? ` (${skipped} already imported)` : ''}.${moreNote}`
+            : `${server.name} is up to date (${skipped} already imported).${moreNote}`,
+          'ok',
+        );
       } else {
         onToast(`Synced ${data.importedCount ?? 0} titles from ${server.name}.`, 'ok');
       }
@@ -261,7 +354,7 @@ export function ServerHubView({
             </p>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2.5">
             {SERVER_OPTIONS.map((opt) => (
               <button
                 key={opt.type}
@@ -296,7 +389,9 @@ export function ServerHubView({
 
             {serverType !== 'local_upload' && (
               <div>
-                <label className="block text-xs text-[#A1A1AA] mb-1">HTTPS Endpoint URL</label>
+                <label className="block text-xs text-[#A1A1AA] mb-1">
+                  {serverType === 'youtube' ? 'YouTube Channel URL or @handle' : 'HTTPS Endpoint URL'}
+                </label>
                 <input
                   required
                   value={baseUrl}
@@ -383,6 +478,96 @@ export function ServerHubView({
                   />
                 </div>
               </>
+            )}
+            {serverType === 'youtube' && (
+              <div className="md:col-span-2 space-y-4">
+                <div
+                  className={`p-3 rounded-lg border text-xs flex items-start gap-2.5 ${
+                    ytApiStatus?.configured
+                      ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                      : 'bg-amber-500/10 border-amber-500/25 text-amber-200'
+                  }`}
+                >
+                  {ytApiStatus?.configured ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  )}
+                  <div className="space-y-1">
+                    {ytApiStatus?.configured ? (
+                      <p>
+                        YouTube Data API v3 is connected on the server. The first sync pulls the entire
+                        upload history starting from the very first video, then checks for new uploads every{' '}
+                        {ytApiStatus.syncIntervalHours} hours while the server is running.
+                      </p>
+                    ) : (
+                      <p>
+                        Add your Google Cloud YouTube Data API v3 key as{' '}
+                        <code className="font-mono bg-black/30 px-1 py-0.5 rounded">YOUTUBE_API_KEY</code> in
+                        AI Studio <strong>Settings → Secrets</strong>. The key stays strictly on the server.
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="text-[#A1A1AA]">Quick fill:</span>
+                  {[
+                    { label: '@GameRaxOfficial', name: 'GameRax', url: 'https://www.youtube.com/@GameRaxOfficial' },
+                    { label: '@thats_a_bad_idea', name: "That's a Bad Idea", url: 'https://www.youtube.com/@thats_a_bad_idea' },
+                  ].map((preset) => (
+                    <button
+                      key={preset.url}
+                      type="button"
+                      onClick={() => {
+                        setName(preset.name);
+                        setBaseUrl(preset.url);
+                        setDraftResult(null);
+                      }}
+                      className="px-2.5 py-1 rounded-md bg-white/8 hover:bg-white/15 border border-white/10 text-[#F4F4F5] font-mono transition-colors cursor-pointer"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs text-[#A1A1AA] mb-1">Import videos into category</label>
+                    <select
+                      value={ytDefaultMediaType}
+                      onChange={(e) => setYtDefaultMediaType(e.target.value as MediaType)}
+                      className="w-full px-3.5 py-2.5 rounded-lg bg-[#18181C] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E11D48]"
+                    >
+                      {YOUTUBE_MEDIA_TYPE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex flex-col justify-end gap-2.5 pb-1">
+                    <label className="flex items-center gap-2 text-xs text-[#D4D4D8] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={ytAutoShortsAsClips}
+                        onChange={(e) => setYtAutoShortsAsClips(e.target.checked)}
+                        className="rounded border-white/20 accent-[#E11D48]"
+                      />
+                      Auto-categorize Shorts (≤ 60s) as Clips
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-[#D4D4D8] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={ytMakePublic}
+                        onChange={(e) => setYtMakePublic(e.target.checked)}
+                        className="rounded border-white/20 accent-[#E11D48]"
+                      />
+                      Make imported videos public in Search
+                    </label>
+                  </div>
+                </div>
+              </div>
             )}
           </div>
 
@@ -471,7 +656,9 @@ export function ServerHubView({
                 ? Cloud
                 : server.serverType === 'local_upload'
                   ? HardDrive
-                  : Server;
+                  : server.serverType === 'youtube'
+                    ? Tv
+                    : Server;
             return (
               <div
                 key={server.id}
@@ -537,7 +724,7 @@ export function ServerHubView({
                         className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer disabled:opacity-50"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
-                        Sync Library
+                        {server.serverType === 'youtube' ? 'Sync Channel' : 'Sync Library'}
                       </button>
                     )}
                   </div>

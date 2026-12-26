@@ -114,6 +114,35 @@ export function sanitizeBaseUrl(rawUrl: string, serverType: ServerType): { valid
   if (serverType === 'local_upload') {
     return { valid: true, url: new URL('https://local-vault.invalid') };
   }
+  if (serverType === 'youtube') {
+    const trimmed = rawUrl.trim();
+    if (/^@[A-Za-z0-9._-]{3,50}$/.test(trimmed)) {
+      return { valid: true, url: new URL(`https://www.youtube.com/${trimmed}`) };
+    }
+    if (/^UC[A-Za-z0-9_-]{20,26}$/.test(trimmed)) {
+      return { valid: true, url: new URL(`https://www.youtube.com/channel/${trimmed}`) };
+    }
+    let ytParsed: URL;
+    try {
+      ytParsed = new URL(trimmed);
+    } catch {
+      return {
+        valid: false,
+        error: 'Enter a valid YouTube channel URL (e.g. https://www.youtube.com/@GameRaxOfficial) or handle.',
+      };
+    }
+    const ytHost = ytParsed.hostname.toLowerCase();
+    if (
+      ytParsed.protocol !== 'https:' ||
+      (ytHost !== 'youtube.com' && ytHost !== 'www.youtube.com' && ytHost !== 'm.youtube.com')
+    ) {
+      return {
+        valid: false,
+        error: 'Only https://www.youtube.com/ channel URLs or @handles are allowed.',
+      };
+    }
+    return { valid: true, url: ytParsed };
+  }
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());

@@ -14,10 +14,10 @@ import {
 } from 'drizzle-orm/pg-core';
 
 export type UserRole = 'admin' | 'user';
-export type ServerType = 'plex' | 'jellyfin' | 'emby' | 'webdav' | 's3' | 'local_upload';
+export type ServerType = 'plex' | 'jellyfin' | 'emby' | 'webdav' | 's3' | 'local_upload' | 'youtube';
 export type ServerStatus = 'connected' | 'error' | 'untested';
 export type MediaType = 'movie' | 'series' | 'anime' | 'kids' | 'podcast' | 'clip' | 'personal';
-export type MetadataSource = 'manual' | 'plex' | 'jellyfin' | 'emby' | 'webdav' | 's3' | 'upload';
+export type MetadataSource = 'manual' | 'plex' | 'jellyfin' | 'emby' | 'webdav' | 's3' | 'upload' | 'youtube';
 export type UploadStatus = 'pending' | 'uploading' | 'processing' | 'ready' | 'failed';
 export type PlaybackMode = 'direct' | 'hls' | 'dash' | 'proxy' | 'embed' | 'preview';
 

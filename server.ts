@@ -19,6 +19,7 @@ import { episodes, mediaItems, uploadJobs } from './src/db/schema.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import { optionalAuth, requireAdmin, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
+  countMediaItemsForServer,
   createCollectionRecord,
   createMediaItemRecord,
   createMediaServerRecord,
@@ -33,6 +34,7 @@ import {
   getAccessibleMediaItem,
   getAdminOverview,
   getConversationMessages,
+  getExistingExternalIdsForServer,
   getFollowList,
   getOrCreateUser,
   getOwnedEpisode,
@@ -40,6 +42,7 @@ import {
   getOwnedServerRecord,
   getPublicUserProfile,
   getUserLibraryPayload,
+  listActiveYouTubeServers,
   listUserConversations,
   logAudit,
   logStreamSession,
@@ -72,6 +75,12 @@ import { syncServerLibrary, testServerConnection, type ServerCredentials } from 
 import { parseCloudStreamLink } from './src/lib/cloud-links.ts';
 import { fetchImdbMetadata } from './src/lib/imdb.ts';
 import { fetchYouTubeVideoMetadata } from './src/lib/youtube.ts';
+import {
+  isYouTubeApiConfigured,
+  parseYouTubeChannelInput,
+  parseYouTubeSyncPrefs,
+  syncYouTubeChannelVideos,
+} from './src/lib/youtube-channel-sync.ts';
 
 async function resolvePcloudDirectUrl(
   code: string,
@@ -723,7 +732,7 @@ const collectionSchema = z.object({
 
 const serverSchema = z.object({
   name: z.string().trim().min(1).max(120),
-  serverType: z.enum(['plex', 'jellyfin', 'emby', 'webdav', 's3', 'local_upload']),
+  serverType: z.enum(['plex', 'jellyfin', 'emby', 'webdav', 's3', 'local_upload', 'youtube']),
   baseUrl: z.string().trim().min(1).max(500),
   credentials: z
     .object({
@@ -735,9 +744,132 @@ const serverSchema = z.object({
       secretAccessKey: z.string().max(500).optional(),
       bucket: z.string().max(200).optional(),
       region: z.string().max(80).optional(),
+      defaultMediaType: z.enum(['movie', 'series', 'anime', 'kids', 'podcast', 'clip', 'personal']).optional(),
+      autoShortsAsClips: z.enum(['true', 'false']).optional(),
+      makePublic: z.enum(['true', 'false']).optional(),
     })
     .optional(),
 });
+
+const YOUTUBE_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000;
+let isYouTubeBackgroundSyncRunning = false;
+
+async function runYouTubeServerSync(
+  server: {
+    id: string;
+    userId: string;
+    baseUrl: string;
+    encryptedCredentials: string | null;
+    authIv: string | null;
+    authTag: string | null;
+  },
+  options: { maxPages: number; stopAfterConsecutiveExisting: number; fullHistoryIfEmpty?: boolean },
+): Promise<{
+  importedCount: number;
+  skippedExisting: number;
+  skippedUnavailable: number;
+  totalCount: number;
+  hasMore?: boolean;
+  channelTitle?: string;
+  error?: string;
+}> {
+  let rawPrefs: Record<string, string | undefined> = {};
+  if (server.encryptedCredentials && server.authIv && server.authTag) {
+    try {
+      rawPrefs = decryptCredentials({
+        ciphertext: server.encryptedCredentials,
+        iv: server.authIv,
+        authTag: server.authTag,
+      });
+    } catch {
+      rawPrefs = {};
+    }
+  }
+  const prefs = parseYouTubeSyncPrefs(rawPrefs);
+  const existingExternalIds = await getExistingExternalIdsForServer(server.userId, server.id);
+
+  const isEmptyInitial = Boolean(options.fullHistoryIfEmpty && existingExternalIds.size === 0);
+  const result = await syncYouTubeChannelVideos(server.baseUrl, {
+    existingExternalIds,
+    prefs,
+    maxPages: isEmptyInitial ? 100 : options.maxPages,
+    stopAfterConsecutiveExisting: isEmptyInitial ? 0 : options.stopAfterConsecutiveExisting,
+  });
+
+  if (result.error && result.videos.length === 0) {
+    await updateServerStatus(server.id, 'error', result.error);
+    const totalCount = await countMediaItemsForServer(server.id);
+    return {
+      importedCount: 0,
+      skippedExisting: result.skippedExisting,
+      skippedUnavailable: result.skippedUnavailable,
+      totalCount,
+      hasMore: result.hasMore,
+      error: result.error,
+    };
+  }
+
+  let importedCount = 0;
+  for (const video of result.videos) {
+    if (existingExternalIds.has(video.externalId)) continue;
+    await createMediaItemRecord({
+      userId: server.userId,
+      serverId: server.id,
+      externalId: video.externalId,
+      mediaType: video.mediaType,
+      title: video.title,
+      overview: video.overview,
+      releaseYear: video.releaseYear,
+      runtimeMinutes: video.runtimeMinutes,
+      genres: video.genres,
+      posterUrl: video.posterUrl,
+      backdropUrl: video.backdropUrl,
+      resolution: video.resolution,
+      containerFormat: 'stream',
+      storageKey: video.storageKey,
+      isPublic: prefs.makePublic,
+      metadataSource: 'youtube',
+    });
+    existingExternalIds.add(video.externalId);
+    importedCount += 1;
+  }
+
+  const totalCount = await countMediaItemsForServer(server.id);
+  await updateServerStatus(server.id, result.error ? 'error' : 'connected', result.error ?? null, totalCount);
+  return {
+    importedCount,
+    skippedExisting: result.skippedExisting,
+    skippedUnavailable: result.skippedUnavailable,
+    totalCount,
+    hasMore: result.hasMore,
+    channelTitle: result.channel?.title,
+    error: result.error,
+  };
+}
+
+async function runScheduledYouTubeSync() {
+  if (!isYouTubeApiConfigured() || isYouTubeBackgroundSyncRunning) return;
+  isYouTubeBackgroundSyncRunning = true;
+  try {
+    const channels = await listActiveYouTubeServers();
+    for (const ch of channels) {
+      try {
+        const summary = await runYouTubeServerSync(ch, {
+          maxPages: 5,
+          stopAfterConsecutiveExisting: 25,
+          fullHistoryIfEmpty: true,
+        });
+        if (summary.importedCount > 0) {
+          console.log(`YouTube auto-sync imported ${summary.importedCount} video(s) for "${ch.name}".`);
+        }
+      } catch (err) {
+        console.error(`YouTube auto-sync failed for server ${ch.id}:`, err);
+      }
+    }
+  } finally {
+    isYouTubeBackgroundSyncRunning = false;
+  }
+}
 
 // Serve safely confined uploaded poster images
 app.get('/api/posters/:filename', (req: Request, res: Response) => {
@@ -2196,6 +2328,14 @@ app.get('/api/stream', async (req: Request, res: Response) => {
   }
 });
 
+// YouTube Data API v3 configuration status (boolean only — never exposes key)
+app.get('/api/youtube/status', requireAuth, (_req: AuthRequest, res: Response) => {
+  res.json({
+    configured: isYouTubeApiConfigured(),
+    syncIntervalHours: YOUTUBE_SYNC_INTERVAL_MS / (60 * 60 * 1000),
+  });
+});
+
 // Personal Media Server routes
 app.post('/api/servers/test', requireAuth, serverProbeLimiter, async (req: AuthRequest, res: Response) => {
   const parsed = serverSchema.safeParse(req.body);
@@ -2223,17 +2363,45 @@ app.post('/api/servers', requireAuth, async (req: AuthRequest, res: Response) =>
     return;
   }
 
+  let normalizedBaseUrl =
+    parsed.data.serverType === 'local_upload' ? 'https://local-vault.invalid' : parsed.data.baseUrl;
+  let storedCreds: Record<string, string | undefined> | undefined = parsed.data.credentials as
+    | Record<string, string | undefined>
+    | undefined;
+
+  if (parsed.data.serverType === 'youtube') {
+    const channelRef = parseYouTubeChannelInput(parsed.data.baseUrl);
+    if (!channelRef) {
+      res.status(400).json({
+        error: 'Enter a valid YouTube channel URL (e.g. https://www.youtube.com/@GameRaxOfficial) or @handle.',
+      });
+      return;
+    }
+    normalizedBaseUrl = channelRef.canonicalUrl;
+    const prefs = parseYouTubeSyncPrefs({
+      defaultMediaType: parsed.data.credentials?.defaultMediaType,
+      autoShortsAsClips: parsed.data.credentials?.autoShortsAsClips,
+      makePublic: parsed.data.credentials?.makePublic,
+    });
+    // Never accept or store a client-supplied YouTube API key; it is read exclusively from process.env.
+    storedCreds = {
+      defaultMediaType: prefs.defaultMediaType,
+      autoShortsAsClips: prefs.autoShortsAsClips ? 'true' : 'false',
+      makePublic: prefs.makePublic ? 'true' : 'false',
+    };
+  }
+
   try {
     let encPayload: { ciphertext: string; iv: string; authTag: string } | null = null;
-    if (parsed.data.credentials && Object.values(parsed.data.credentials).some(Boolean)) {
-      encPayload = encryptCredentials(parsed.data.credentials as Record<string, string | undefined>);
+    if (storedCreds && Object.values(storedCreds).some(Boolean)) {
+      encPayload = encryptCredentials(storedCreds);
     }
 
     const server = await createMediaServerRecord({
       userId: req.dbUser!.id,
       name: parsed.data.name,
       serverType: parsed.data.serverType,
-      baseUrl: parsed.data.serverType === 'local_upload' ? 'https://local-vault.invalid' : parsed.data.baseUrl,
+      baseUrl: normalizedBaseUrl,
       encryptedCredentials: encPayload?.ciphertext ?? null,
       authIv: encPayload?.iv ?? null,
       authTag: encPayload?.authTag ?? null,
@@ -2281,7 +2449,7 @@ app.post('/api/servers/:id/test', requireAuth, serverProbeLimiter, async (req: A
       return;
     }
     let creds: ServerCredentials = {};
-    if (server.encryptedCredentials && server.authIv && server.authTag) {
+    if (server.serverType !== 'youtube' && server.encryptedCredentials && server.authIv && server.authTag) {
       try {
         creds = decryptCredentials({
           ciphertext: server.encryptedCredentials,
@@ -2318,6 +2486,33 @@ app.post('/api/servers/:id/sync', requireAuth, serverProbeLimiter, async (req: A
       res.status(404).json({ error: 'Server not found.' });
       return;
     }
+
+    if (server.serverType === 'youtube') {
+      const summary = await runYouTubeServerSync(server, {
+        maxPages: 100,
+        stopAfterConsecutiveExisting: 0,
+      });
+      if (summary.error && summary.importedCount === 0) {
+        res.status(400).json({ error: summary.error });
+        return;
+      }
+      await logAudit({
+        actorUserId: req.dbUser!.id,
+        action: 'server.sync',
+        targetType: 'media_server',
+        targetId: server.id,
+        details: {
+          serverType: 'youtube',
+          importedCount: summary.importedCount,
+          skippedExisting: summary.skippedExisting,
+          skippedUnavailable: summary.skippedUnavailable,
+          hasMore: Boolean(summary.hasMore),
+        },
+      });
+      res.json(summary);
+      return;
+    }
+
     let creds: ServerCredentials = {};
     if (server.encryptedCredentials && server.authIv && server.authTag) {
       try {
@@ -2339,10 +2534,12 @@ app.post('/api/servers/:id/sync', requireAuth, serverProbeLimiter, async (req: A
       return;
     }
 
+    const existingExternalIds = await getExistingExternalIdsForServer(server.userId, server.id);
     let importedCount = 0;
     for (const discovered of syncResult.items) {
+      if (discovered.externalId && existingExternalIds.has(discovered.externalId)) continue;
       await createMediaItemRecord({
-        userId: req.dbUser!.id,
+        userId: server.userId,
         serverId: server.id,
         externalId: discovered.externalId,
         mediaType: discovered.mediaType,
@@ -2357,10 +2554,12 @@ app.post('/api/servers/:id/sync', requireAuth, serverProbeLimiter, async (req: A
         metadataSource:
           server.serverType === 'local_upload' ? 'upload' : server.serverType,
       });
+      if (discovered.externalId) existingExternalIds.add(discovered.externalId);
       importedCount += 1;
     }
 
-    await updateServerStatus(server.id, 'connected', null, server.libraryCount + importedCount);
+    const totalCount = await countMediaItemsForServer(server.id);
+    await updateServerStatus(server.id, 'connected', null, totalCount);
     await logAudit({
       actorUserId: req.dbUser!.id,
       action: 'server.sync',
@@ -2368,7 +2567,7 @@ app.post('/api/servers/:id/sync', requireAuth, serverProbeLimiter, async (req: A
       targetId: server.id,
       details: { importedCount },
     });
-    res.json({ importedCount });
+    res.json({ importedCount, totalCount });
   } catch {
     res.status(500).json({ error: 'Failed to sync media server library.' });
   }
@@ -2512,6 +2711,14 @@ async function start() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`MOGU server listening on http://0.0.0.0:${PORT}`);
+    if (isYouTubeApiConfigured()) {
+      setTimeout(() => {
+        void runScheduledYouTubeSync();
+      }, 30_000).unref();
+      setInterval(() => {
+        void runScheduledYouTubeSync();
+      }, YOUTUBE_SYNC_INTERVAL_MS).unref();
+    }
   });
 }
 

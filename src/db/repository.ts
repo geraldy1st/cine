@@ -1347,6 +1347,45 @@ export async function deleteMediaServerRecord(userId: string, serverId: string) 
   }
 }
 
+export async function getExistingExternalIdsForServer(userId: string, serverId: string): Promise<Set<string>> {
+  try {
+    const rows = await db
+      .select({ externalId: mediaItems.externalId })
+      .from(mediaItems)
+      .where(and(eq(mediaItems.userId, userId), eq(mediaItems.serverId, serverId)));
+    const result = new Set<string>();
+    for (const row of rows) {
+      if (row.externalId) result.add(row.externalId);
+    }
+    return result;
+  } catch (error) {
+    wrapDbError('getExistingExternalIdsForServer', error);
+  }
+}
+
+export async function countMediaItemsForServer(serverId: string): Promise<number> {
+  try {
+    const rows = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(mediaItems)
+      .where(eq(mediaItems.serverId, serverId));
+    return rows[0]?.count ?? 0;
+  } catch (error) {
+    wrapDbError('countMediaItemsForServer', error);
+  }
+}
+
+export async function listActiveYouTubeServers() {
+  try {
+    return await db
+      .select()
+      .from(mediaServers)
+      .where(and(eq(mediaServers.serverType, 'youtube'), eq(mediaServers.isActive, true)));
+  } catch (error) {
+    wrapDbError('listActiveYouTubeServers', error);
+  }
+}
+
 export async function createUploadJobRecord(input: {
   userId: string;
   mediaItemId?: string | null;

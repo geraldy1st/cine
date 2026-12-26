@@ -1,5 +1,6 @@
 import { sanitizeBaseUrl } from './security.ts';
 import type { ServerType } from '../db/schema.ts';
+import { testYouTubeChannelConnection } from './youtube-channel-sync.ts';
 
 export interface ServerCredentials {
   token?: string;
@@ -56,6 +57,9 @@ export async function testServerConnection(
       statusText: 'Built-in upload vault is active and ready.',
       serverName: 'Local Upload Vault',
     };
+  }
+  if (serverType === 'youtube') {
+    return testYouTubeChannelConnection(baseUrl);
   }
 
   const check = sanitizeBaseUrl(baseUrl, serverType);
