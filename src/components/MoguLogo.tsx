@@ -7,7 +7,7 @@ interface MoguLogoProps {
 export function MoguLogo({ className = '' }: MoguLogoProps) {
   return (
     <span
-      className={`inline-flex items-center font-display font-extrabold tracking-[0.14em] select-none ${className}`}
+      className={`inline-flex items-center font-display font-extrabold tracking-[0.14em] text-white select-none ${className}`}
       aria-label="MOGU"
     >
       <span aria-hidden="true">M</span>
@@ -16,26 +16,23 @@ export function MoguLogo({ className = '' }: MoguLogoProps) {
         aria-hidden="true"
         className="w-[0.96em] h-[0.96em] mx-[0.04em] -mt-[0.04em] shrink-0"
       >
-        <circle cx="16" cy="16" r="14.5" fill="#E11D48" />
-        {/* Happy squinting eyes */}
+        <circle cx="16" cy="16" r="14.5" fill="#FFFFFF" />
+        {/* Two black "^" happy eyes, no mouth */}
         <path
-          d="M9.2 13.6 Q11.5 9.8 13.8 13.6"
+          d="M7.5 17 L10.75 11.5 L14 17"
           fill="none"
-          stroke="#FFFFFF"
+          stroke="#09090B"
           strokeWidth="2.5"
           strokeLinecap="round"
+          strokeLinejoin="round"
         />
         <path
-          d="M18.2 13.6 Q20.5 9.8 22.8 13.6"
+          d="M18 17 L21.25 11.5 L24.5 17"
           fill="none"
-          stroke="#FFFFFF"
+          stroke="#09090B"
           strokeWidth="2.5"
           strokeLinecap="round"
-        />
-        {/* Big joyful smile */}
-        <path
-          d="M9.2 17.6 C10.6 25 21.4 25 22.8 17.6 Z"
-          fill="#FFFFFF"
+          strokeLinejoin="round"
         />
       </svg>
       <span aria-hidden="true">GU</span>
